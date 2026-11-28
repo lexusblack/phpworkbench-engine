@@ -350,6 +350,7 @@ fn action_for_entry_menu_item(action_id: &str) -> Option<Box<dyn Action>> {
         ids::PULL => Some(git::Pull.boxed_clone()),
         ids::STASH_CHANGES => Some(git::StashAll.boxed_clone()),
         ids::UNSTASH_CHANGES => Some(git::StashPop.boxed_clone()),
+        ids::RESOLVE_CONFLICTS => Some(crate::conflicts_dialog::ResolveConflicts.boxed_clone()),
         _ => None,
     }
 }
@@ -9328,6 +9329,18 @@ impl GitPanel {
             .when(file_count > 0, |this| {
                 this.child(Chip::new(file_count.to_string()).label_color(Color::Muted))
             })
+            .when(section == Section::Conflict && file_count > 0, |this| {
+                this.child(
+                    Button::new("conflicts-resolve-modal-btn", "Resolve…")
+                        .size(ButtonSize::Compact)
+                        .style(ButtonStyle::Filled)
+                        .tooltip(Tooltip::text("Open Resolve Conflicts dialog (PhpStorm style)"))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(Box::new(crate::conflicts_dialog::ResolveConflicts), cx);
+                        }),
+                )
+            })
             .child(if section_is_empty {
                 gpui::Empty.into_any_element()
             } else {
@@ -15866,6 +15879,13 @@ mod tests {
     #[gpui::test]
     async fn test_history_tab_pane_navigation_focuses_rendered_panel(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().dock = Some(DockPosition::Right.into());
+                })
+            });
+        });
 
         let (_, _project, workspace, panel, mut cx) =
             setup_git_panel_with_changes(cx, json!({ ".git": {} }), &[]).await;

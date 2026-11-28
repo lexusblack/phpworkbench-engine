@@ -290,6 +290,7 @@ pub mod entry_menu_action {
     pub const PULL: &str = "git.pull";
     pub const STASH_CHANGES: &str = "git.stash_changes";
     pub const UNSTASH_CHANGES: &str = "git.unstash_changes";
+    pub const RESOLVE_CONFLICTS: &str = "git.resolve_conflicts";
 
     /// Action identifiers in this prefix are rendered inside the `Git`
     /// submenu rather than directly in the top-level menu.
@@ -426,6 +427,7 @@ pub fn menu_items_for(state: EntryMenuState) -> Vec<MenuItemSpec> {
         item("Pull", true, ids::PULL),
         item("Stash Changes...", tracked, ids::STASH_CHANGES),
         item("Unstash Changes...", true, ids::UNSTASH_CHANGES),
+        item("Resolve Conflicts...", true, ids::RESOLVE_CONFLICTS),
     ]
 }
 
@@ -481,6 +483,7 @@ mod entry_menu_tests {
                 "Pull",
                 "Stash Changes...",
                 "Unstash Changes...",
+                "Resolve Conflicts...",
             ]
         );
     }
@@ -598,6 +601,7 @@ mod entry_menu_tests {
                 ids::PULL,
                 ids::STASH_CHANGES,
                 ids::UNSTASH_CHANGES,
+                ids::RESOLVE_CONFLICTS,
             ]
         );
     }

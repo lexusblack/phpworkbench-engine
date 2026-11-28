@@ -451,6 +451,20 @@ fn render_conflict_buttons(
                     }),
             )
         })
+        .child(Divider::vertical())
+        .child(
+            Button::new("open-conflicts-dialog-btn", "Conflicts Dialog…")
+                .label_size(LabelSize::Small)
+                .start_icon(
+                    Icon::new(IconName::GitMergeConflict)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .tooltip(Tooltip::text("Open PhpStorm-style Conflicts dialog"))
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::conflicts_dialog::ResolveConflicts), cx);
+                }),
+        )
         .into_any()
 }
 
@@ -596,6 +610,7 @@ impl MergeConflictIndicator {
         }
     }
 
+    #[allow(dead_code)]
     fn resolve_with_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.dispatch_action(
             Box::new(ResolveConflictedFilesWithAgent {
@@ -669,12 +684,13 @@ impl Render for MergeConflictIndicator {
                         Tooltip::with_meta(
                             tooltip_label.clone(),
                             None,
-                            "Click to Resolve with Agent",
+                            "Click to open Resolve Conflicts dialog or resolve with Agent",
                             cx,
                         )
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.resolve_with_agent(window, cx);
+                        let _ = this;
+                        window.dispatch_action(Box::new(crate::conflicts_dialog::ResolveConflicts), cx);
                     })),
             )
             .child(
