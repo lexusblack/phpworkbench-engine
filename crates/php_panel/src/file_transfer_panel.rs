@@ -11,6 +11,7 @@ pub struct FileTransferPanel {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     active_server_filter: Option<String>,
+    scroll_handle: ScrollHandle,
 }
 
 impl EventEmitter<PanelEvent> for FileTransferPanel {}
@@ -88,6 +89,7 @@ impl FileTransferPanel {
                     workspace: workspace.weak_handle(),
                     focus_handle,
                     active_server_filter: None,
+                    scroll_handle: ScrollHandle::new(),
                 }
             })
         })
@@ -96,7 +98,7 @@ impl FileTransferPanel {
 
 impl Render for FileTransferPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (history, active_server, is_auto_upload) = if cx.has_global::<DeployTransferGlobal>() {
+        let (history, active_server, is_auto_upload, transfer_state) = if cx.has_global::<DeployTransferGlobal>() {
             let global = cx.global::<DeployTransferGlobal>();
             let shared = if cx.has_global::<DeployShared>() {
                 Some(cx.global::<DeployShared>())
@@ -105,10 +107,13 @@ impl Render for FileTransferPanel {
             };
             let active = shared.and_then(|s| s.active.clone()).unwrap_or_else(|| "No Server".to_string());
             let auto = shared.map(|s| s.auto_upload).unwrap_or(false);
-            (global.history.clone(), active, auto)
+            (global.history.clone(), active, auto, global.state.clone())
         } else {
-            (Vec::new(), "No Server".to_string(), false)
+            (Vec::new(), "No Server".to_string(), false, crate::DeployTransferState::Idle)
         };
+
+        // Auto-scroll to bottom on new logs or active transfers
+        self.scroll_handle.scroll_to_bottom();
 
         // Collect unique servers from history
         let mut servers: Vec<String> = Vec::new();
@@ -213,109 +218,158 @@ impl Render for FileTransferPanel {
                                                 Label::new(srv)
                                                     .size(LabelSize::Small)
                                                     .color(if is_active { Color::Default } else { Color::Muted }),
-                                            ),
-                                    )
-                            })),
-                    )
-                    // Right: Actions (Auto-upload, Clear, Close)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            // Auto-upload pill
-                            .child(
-                                div()
-                                    .id("auto-upload-toggle-pill")
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_xs()
-                                    .bg(if is_auto_upload { gpui::rgb(0x1d3a2e) } else { gpui::rgb(0x3a2e1d) })
-                                    .on_click(cx.listener(|_this, _, _window, cx| {
-                                        if cx.has_global::<DeployShared>() {
-                                            let current = cx.global::<DeployShared>().auto_upload;
-                                            cx.global_mut::<DeployShared>().auto_upload = !current;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        Label::new(if is_auto_upload { "Auto-upload: ON" } else { "Auto-upload: OFF" })
-                                            .size(LabelSize::Custom(Rems(0.72)))
-                                            .color(if is_auto_upload { Color::Success } else { Color::Warning }),
                                     ),
-                            )
-                            // Clear Log button
-                            .child(
-                                IconButton::new("clear-transfer-log", IconName::Trash)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Clear Log"))
-                                    .on_click(cx.listener(|_this, _, _window, cx| {
-                                        if cx.has_global::<DeployTransferGlobal>() {
-                                            cx.global_mut::<DeployTransferGlobal>().history.clear();
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            // Close bottom dock button
-                            .child(
-                                IconButton::new("close-transfer-panel", IconName::Close)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Hide Tool Window (Esc)"))
-                                    .on_click(cx.listener(|_this, _, window, cx| {
-                                        window.dispatch_action(Box::new(workspace::ToggleBottomDock), cx);
-                                    })),
-                            ),
-                    ),
-            )
-            // Log body
-            .child(
-                v_flex()
-                    .id("file-transfer-console-scroll")
-                    .size_full()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .font_buffer(cx)
-                    .p_2p5()
-                    .gap_1()
-                    .when(filtered_history.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .p_4()
-                                .items_center()
-                                .child(
-                                    Label::new("No file transfer logs. Saved file changes and manual uploads will appear here.")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                ),
-                        )
-                    })
-                    .children(filtered_history.into_iter().enumerate().map(|(idx, entry)| {
-                        let is_err = !entry.success;
-                        let text_color = if is_err {
-                            Color::Error
-                        } else if entry.message.starts_with("Upload to") && entry.message.contains("completed") {
-                            Color::Success
-                        } else if entry.message.starts_with("Create folder") {
-                            Color::Accent
-                        } else {
-                            Color::Default
-                        };
-
-                        h_flex()
-                            .id(SharedString::from(format!("log-entry-{}", idx)))
-                            .items_start()
-                            .gap_2()
-                            .child(
-                                Label::new(format!("[{}]", entry.timestamp))
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new(entry.message.clone())
-                                    .size(LabelSize::Small)
-                                    .color(text_color),
                             )
                     })),
             )
+            // Center: Live transfer status / finished status
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(match &transfer_state {
+                        crate::DeployTransferState::Transferring { message, .. } => Some((
+                            IconName::RotateCw,
+                            Color::Accent,
+                            gpui::rgb(0x1a2e3b),
+                            message.clone(),
+                        )),
+                        crate::DeployTransferState::Finished { message, success: true, .. } => Some((
+                            IconName::Check,
+                            Color::Success,
+                            gpui::rgb(0x1a3b2e),
+                            message.clone(),
+                        )),
+                        crate::DeployTransferState::Finished { message, success: false, .. } => Some((
+                            IconName::Warning,
+                            Color::Error,
+                            gpui::rgb(0x3b1a1a),
+                            message.clone(),
+                        )),
+                        crate::DeployTransferState::Idle => None,
+                    }, |this, (icon, icon_color, bg_color, msg)| {
+                        this.px_2()
+                            .py_0p5()
+                            .rounded_xs()
+                            .bg(bg_color)
+                            .child(Icon::new(icon).size(IconSize::Small).color(icon_color))
+                            .child(
+                                Label::new(msg)
+                                    .size(LabelSize::Small)
+                                    .color(icon_color)
+                                    .weight(FontWeight::SEMIBOLD),
+                            )
+                    })
+            )
+            // Right: Actions (Auto-upload, Clear, Close)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    // Auto-upload pill
+                    .child(
+                        div()
+                            .id("auto-upload-toggle-pill")
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_xs()
+                            .bg(if is_auto_upload { gpui::rgb(0x1d3a2e) } else { gpui::rgb(0x3a2e1d) })
+                            .on_click(cx.listener(|_this, _, _window, cx| {
+                                if cx.has_global::<DeployShared>() {
+                                    let current = cx.global::<DeployShared>().auto_upload;
+                                    cx.global_mut::<DeployShared>().auto_upload = !current;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                Label::new(if is_auto_upload { "Auto-upload: ON" } else { "Auto-upload: OFF" })
+                                    .size(LabelSize::Custom(Rems(0.72)))
+                                    .color(if is_auto_upload { Color::Success } else { Color::Warning }),
+                            ),
+                    )
+                    // Clear Log button
+                    .child(
+                        IconButton::new("clear-transfer-log", IconName::Trash)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Clear Log"))
+                            .on_click(cx.listener(|_this, _, _window, cx| {
+                                if cx.has_global::<DeployTransferGlobal>() {
+                                    cx.global_mut::<DeployTransferGlobal>().history.clear();
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    // Close bottom dock button
+                    .child(
+                        IconButton::new("close-transfer-panel", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Hide Tool Window (Esc)"))
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                window.dispatch_action(Box::new(workspace::ToggleBottomDock), cx);
+                            })),
+                    ),
+            ),
+    )
+    // Log body
+    .child(
+        v_flex()
+            .id("file-transfer-console-scroll")
+            .track_scroll(&self.scroll_handle)
+            .size_full()
+            .flex_1()
+            .overflow_y_scroll()
+            .font_buffer(cx)
+            .p_2p5()
+            .gap_1()
+            .when(filtered_history.is_empty(), |this| {
+                this.child(
+                    div()
+                        .p_4()
+                        .items_center()
+                        .child(
+                            Label::new("No file transfer logs. Saved file changes and manual uploads will appear here.")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+            })
+            .children(filtered_history.into_iter().enumerate().map(|(idx, entry)| {
+                let is_err = !entry.success || entry.message.starts_with("FAILED") || entry.message.contains("failed") || entry.message.contains("error");
+                let is_ok = entry.message.ends_with("(OK)") || (entry.message.starts_with("uploaded ") && !is_err) || (entry.message.starts_with("Upload to") && entry.message.contains("completed"));
+                let is_uploading = entry.message.contains("Uploading ");
+                let (icon_name, text_color) = if is_err {
+                    (IconName::Warning, Color::Error)
+                } else if is_ok {
+                    (IconName::Check, Color::Success)
+                } else if is_uploading {
+                    (IconName::ArrowUp, Color::Accent)
+                } else if entry.message.starts_with("Create folder") {
+                    (IconName::FolderAdd, Color::Accent)
+                } else {
+                    (IconName::File, Color::Default)
+                };
+
+                h_flex()
+                    .id(SharedString::from(format!("log-entry-{}", idx)))
+                    .items_start()
+                    .gap_1p5()
+                    .child(
+                        Label::new(format!("[{}]", entry.timestamp))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Icon::new(icon_name)
+                            .size(IconSize::XSmall)
+                            .color(text_color),
+                    )
+                    .child(
+                        Label::new(entry.message.clone())
+                            .size(LabelSize::Small)
+                            .color(text_color),
+                    )
+            })),
+    )
     }
 }

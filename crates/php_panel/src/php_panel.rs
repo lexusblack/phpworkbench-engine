@@ -4371,6 +4371,38 @@ pub enum DeployTransferState {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum DeployProgressEvent {
+    FileStarting {
+        index: usize,
+        total: usize,
+        rel_path: String,
+        server: String,
+    },
+    FileCompleted {
+        index: usize,
+        total: usize,
+        rel_path: String,
+        server: String,
+        success: bool,
+        error: Option<String>,
+    },
+    Finished {
+        total: usize,
+        uploaded: usize,
+        failed: usize,
+        server: String,
+        errors: Vec<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum DeployStreamEvent {
+    Line(String),
+    ErrorLine(String),
+    Finished { success: bool, final_msg: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferLogEntry {
     pub timestamp: String,
@@ -5531,7 +5563,7 @@ pub fn execute_deploy_upload(
 
     let start_desc = format!("Uploading {} to {}…", file_desc, server);
     set_deploy_transfer_started(start_desc.clone(), cx);
-    record_transfer_log("Upload", &server, &file_desc, true, start_desc, cx);
+    record_transfer_log("Upload", &server, &file_desc, true, start_desc.clone(), cx);
 
     workspace.show_toast(
         Toast::new(
@@ -5549,7 +5581,12 @@ pub fn execute_deploy_upload(
     let file_desc_clone = file_desc.clone();
     let file_desc_log = file_desc.clone();
 
-    let task: Task<Result<String, String>> = cx.background_spawn(async move {
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<DeployStreamEvent>();
+    let tx_out = tx.clone();
+    let tx_err = tx.clone();
+    let tx_done = tx.clone();
+
+    std::thread::spawn(move || {
         let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
         cmd.current_dir(&root_clone)
             .arg("upload")
@@ -5563,71 +5600,177 @@ pub fn execute_deploy_upload(
             cmd.arg("--path").arg(".");
         }
 
-        let output = cmd.output().map_err(|e| e.to_string())?;
-        if output.status.success() {
-            let msg = String::from_utf8_lossy(&output.stdout);
-            let display = msg.trim();
-            if display.is_empty() {
-                Ok(format!(
-                    "Uploaded {} to {}",
-                    file_desc_clone, server_clone
-                ))
-            } else {
-                Ok(display.to_string())
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx_done.unbounded_send(DeployStreamEvent::Finished {
+                    success: false,
+                    final_msg: format!("Failed to spawn php-deploy: {e}"),
+                });
+                return;
             }
-        } else {
-            let err = String::from_utf8_lossy(&output.stderr);
-            Err(err.trim().to_string())
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let t1 = std::thread::spawn(move || {
+            if let Some(stdout) = stdout {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdout);
+                for line in reader.lines().flatten() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let _ = tx_out.unbounded_send(DeployStreamEvent::Line(trimmed.to_string()));
+                    }
+                }
+            }
+        });
+
+        let mut err_lines = Vec::new();
+        let t2 = std::thread::spawn(move || {
+            let mut errs = Vec::new();
+            if let Some(stderr) = stderr {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stderr);
+                for line in reader.lines().flatten() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        errs.push(trimmed.to_string());
+                        let _ = tx_err.unbounded_send(DeployStreamEvent::ErrorLine(trimmed.to_string()));
+                    }
+                }
+            }
+            errs
+        });
+
+        let _ = t1.join();
+        if let Ok(errs) = t2.join() {
+            err_lines = errs;
         }
+
+        let status = child.wait();
+        let success = status.as_ref().map(|s| s.success()).unwrap_or(false) && err_lines.is_empty();
+        let final_msg = if success {
+            format!("Uploaded {} to {}", file_desc_clone, server_clone)
+        } else if !err_lines.is_empty() {
+            err_lines.join("; ")
+        } else {
+            format!("Upload failed with exit code {:?}", status.ok().and_then(|s| s.code()))
+        };
+
+        let _ = tx_done.unbounded_send(DeployStreamEvent::Finished { success, final_msg });
     });
 
     cx.spawn(async move |workspace, cx| {
-        let result = task.await;
-        workspace
-            .update(cx, |workspace, cx| {
-                match &result {
-                    Ok(msg) => {
-                        set_deploy_transfer_finished(true, msg.clone(), cx);
-                        record_transfer_log("Upload", &server_name, &file_desc_log, true, msg.clone(), cx);
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<DeployNotification>(),
-                                msg.clone(),
-                            )
-                            .autohide(),
-                            cx,
-                        );
+        while let Some(event) = rx.next().await {
+            workspace.update(cx, |workspace, cx| {
+                match event {
+                    DeployStreamEvent::Line(line) => {
+                        if let Some(rest) = line.strip_prefix("uploading ") {
+                            let rel = rest.trim();
+                            let file_name = Path::new(rel).file_name().and_then(|f| f.to_str()).unwrap_or(rel);
+                            set_deploy_transfer_started(format!("Uploading {file_name} to {server_name}…"), cx);
+                            record_transfer_log(
+                                "Upload",
+                                &server_name,
+                                rel,
+                                true,
+                                format!("Uploading {rel} to {server_name}…"),
+                                cx,
+                            );
+                        } else if let Some(rest) = line.strip_prefix("uploaded ") {
+                            let rel = rest.trim();
+                            record_transfer_log(
+                                "Upload",
+                                &server_name,
+                                rel,
+                                true,
+                                format!("uploaded {rel} (OK)"),
+                                cx,
+                            );
+                        } else {
+                            record_transfer_log(
+                                "Upload",
+                                &server_name,
+                                &file_desc_log,
+                                true,
+                                line,
+                                cx,
+                            );
+                        }
                     }
-                    Err(err) => {
-                        set_deploy_transfer_finished(false, format!("Upload failed: {err}"), cx);
-                        record_transfer_log("Upload (failed)", &server_name, &file_desc_log, false, format!("Upload to {server_name} failed: {err}"), cx);
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<DeployNotification>(),
-                                format!("Upload to {} failed: {}", server_name, err),
-                            ),
-                            cx,
-                        );
+                    DeployStreamEvent::ErrorLine(err_line) => {
+                        if let Some(rest) = err_line.strip_prefix("failed ") {
+                            let parts: Vec<&str> = rest.splitn(2, ':').collect();
+                            let file_part = parts.first().unwrap_or(&"");
+                            record_transfer_log(
+                                "Upload (failed)",
+                                &server_name,
+                                file_part.trim(),
+                                false,
+                                format!("FAILED {rest}"),
+                                cx,
+                            );
+                        } else {
+                            record_transfer_log(
+                                "Upload (failed)",
+                                &server_name,
+                                &file_desc_log,
+                                false,
+                                format!("FAILED: {err_line}"),
+                                cx,
+                            );
+                        }
                     }
-                }
+                    DeployStreamEvent::Finished { success, final_msg } => {
+                        if success {
+                            let succ_msg = format!("✓ Uploaded {file_desc_log} to {server_name}");
+                            set_deploy_transfer_finished(true, succ_msg.clone(), cx);
+                            record_transfer_log("Upload", &server_name, &file_desc_log, true, format!("Upload to {server_name} completed: {succ_msg}"), cx);
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<DeployNotification>(),
+                                    succ_msg,
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        } else {
+                            let err_msg = format!("⚠ Upload failed: {final_msg}");
+                            set_deploy_transfer_finished(false, err_msg.clone(), cx);
+                            record_transfer_log("Upload (failed)", &server_name, &file_desc_log, false, format!("Upload to {server_name} failed: {final_msg}"), cx);
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<DeployNotification>(),
+                                    format!("Upload to {} failed: {}", server_name, final_msg),
+                                ),
+                                cx,
+                            );
+                        }
 
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| {
-                                match result {
-                                    Ok(msg) => panel.saved_message = Some(msg),
-                                    Err(err) => panel.saved_message = Some(format!("upload error: {err}")),
-                                }
-                                cx.notify();
-                            })
-                            .log_err();
+                        if cx.has_global::<DeployShared>() {
+                            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        if success {
+                                            panel.saved_message = Some(final_msg);
+                                        } else {
+                                            panel.saved_message = Some(format!("upload error: {final_msg}"));
+                                        }
+                                        cx.notify();
+                                    })
+                                    .log_err();
+                            }
+                        }
                     }
                 }
-            })
-            .log_err();
-    })
-    .detach();
+            }).ok();
+        }
+    }).detach();
 }
 
 pub fn execute_deploy_download(
@@ -5749,21 +5892,36 @@ pub fn execute_deploy_batch_upload(
     let root_clone = root.clone();
     let count_log = count;
 
-    set_deploy_transfer_started(format!("Uploading {} file(s) to {}…", count, server), cx);
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<DeployProgressEvent>();
+
+    let initial_msg = format!("Uploading {} file(s) to {}…", count, server);
+    set_deploy_transfer_started(initial_msg.clone(), cx);
 
     workspace.show_toast(
         Toast::new(
             NotificationId::unique::<DeployNotification>(),
-            format!("Uploading {} file(s) to {}…", count, server),
+            initial_msg,
         )
         .autohide(),
         cx,
     );
 
-    let task: Task<Result<String, String>> = cx.background_spawn(async move {
+    let tx_worker = tx.clone();
+    std::thread::spawn(move || {
         let mut uploaded = 0;
+        let mut failed = 0;
         let mut errors = Vec::new();
-        for (abs, rel) in files {
+        let total = files.len();
+
+        for (i, (abs, rel)) in files.into_iter().enumerate() {
+            let index = i + 1;
+            let _ = tx_worker.unbounded_send(DeployProgressEvent::FileStarting {
+                index,
+                total,
+                rel_path: rel.clone(),
+                server: server_clone.clone(),
+            });
+
             let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
             cmd.current_dir(&root_clone)
                 .arg("upload")
@@ -5773,80 +5931,166 @@ pub fn execute_deploy_batch_upload(
                 .arg(&rel)
                 .arg("--from")
                 .arg(&abs);
+
             match cmd.output() {
-                Ok(out) if out.status.success() => uploaded += 1,
+                Ok(out) if out.status.success() => {
+                    uploaded += 1;
+                    let _ = tx_worker.unbounded_send(DeployProgressEvent::FileCompleted {
+                        index,
+                        total,
+                        rel_path: rel,
+                        server: server_clone.clone(),
+                        success: true,
+                        error: None,
+                    });
+                }
                 Ok(out) => {
+                    failed += 1;
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     let err_display = if err.is_empty() {
-                        String::from_utf8_lossy(&out.stdout).trim().to_string()
+                        let out_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if out_str.is_empty() {
+                            format!("exit {}", out.status.code().unwrap_or(1))
+                        } else {
+                            out_str
+                        }
                     } else {
                         err
                     };
                     errors.push(format!("{rel}: {err_display}"));
+                    let _ = tx_worker.unbounded_send(DeployProgressEvent::FileCompleted {
+                        index,
+                        total,
+                        rel_path: rel,
+                        server: server_clone.clone(),
+                        success: false,
+                        error: Some(err_display),
+                    });
                 }
-                Err(e) => errors.push(format!("{rel}: {e}")),
+                Err(e) => {
+                    failed += 1;
+                    let err_display = e.to_string();
+                    errors.push(format!("{rel}: {err_display}"));
+                    let _ = tx_worker.unbounded_send(DeployProgressEvent::FileCompleted {
+                        index,
+                        total,
+                        rel_path: rel,
+                        server: server_clone.clone(),
+                        success: false,
+                        error: Some(err_display),
+                    });
+                }
             }
         }
-        if errors.is_empty() {
-            Ok(format!("Uploaded {} file(s) to {}", uploaded, server_clone))
-        } else {
-            Err(format!(
-                "Uploaded {}/{} file(s) to {}, errors: {}",
-                uploaded,
-                count,
-                server_clone,
-                errors.join("; ")
-            ))
-        }
+
+        let _ = tx_worker.unbounded_send(DeployProgressEvent::Finished {
+            total,
+            uploaded,
+            failed,
+            server: server_clone,
+            errors,
+        });
     });
 
     cx.spawn(async move |workspace, cx| {
-        let result = task.await;
-        workspace
-            .update(cx, |workspace, cx| {
-                match &result {
-                    Ok(msg) => {
-                        set_deploy_transfer_finished(true, msg.clone(), cx);
-                        record_transfer_log("Batch Upload", &server_name, &format!("{count_log} files"), true, msg.clone(), cx);
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<DeployNotification>(),
-                                msg.clone(),
-                            )
-                            .autohide(),
+        while let Some(event) = rx.next().await {
+            workspace.update(cx, |workspace, cx| {
+                match event {
+                    DeployProgressEvent::FileStarting { index, total, rel_path, server } => {
+                        let file_name = Path::new(&rel_path).file_name().and_then(|f| f.to_str()).unwrap_or(&rel_path);
+                        let progress_msg = format!("[{index}/{total}] Uploading {file_name} to {server}…");
+                        set_deploy_transfer_started(progress_msg, cx);
+                        record_transfer_log(
+                            "Batch Upload",
+                            &server,
+                            &rel_path,
+                            true,
+                            format!("[{index}/{total}] Uploading {rel_path} to {server}…"),
                             cx,
                         );
                     }
-                    Err(err) => {
-                        set_deploy_transfer_finished(false, format!("Upload failed: {err}"), cx);
-                        record_transfer_log("Batch Upload (failed)", &server_name, &format!("{count_log} files"), false, format!("Upload to {server_name} failed: {err}"), cx);
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<DeployNotification>(),
-                                format!("Upload to {} failed: {}", server_name, err),
-                            ),
-                            cx,
-                        );
+                    DeployProgressEvent::FileCompleted { index: _, total: _, rel_path, server, success, error } => {
+                        if success {
+                            record_transfer_log(
+                                "Batch Upload",
+                                &server,
+                                &rel_path,
+                                true,
+                                format!("uploaded {rel_path} (OK)"),
+                                cx,
+                            );
+                        } else {
+                            let err_msg = error.unwrap_or_else(|| "unknown error".to_string());
+                            record_transfer_log(
+                                "Batch Upload (failed)",
+                                &server,
+                                &rel_path,
+                                false,
+                                format!("FAILED {rel_path}: {err_msg}"),
+                                cx,
+                            );
+                        }
                     }
-                }
+                    DeployProgressEvent::Finished { total, uploaded, failed, server, errors } => {
+                        if failed == 0 {
+                            let msg = format!("✓ Uploaded all {uploaded} file(s) to {server}");
+                            set_deploy_transfer_finished(true, msg.clone(), cx);
+                            record_transfer_log(
+                                "Batch Upload",
+                                &server,
+                                &format!("{total} files"),
+                                true,
+                                format!("Batch Upload to {server} completed successfully ({uploaded} files)"),
+                                cx,
+                            );
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<DeployNotification>(),
+                                    msg.clone(),
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        } else {
+                            let first_err = errors.first().cloned().unwrap_or_default();
+                            let msg = format!("⚠ Upload failed: {failed} of {total} failed ({first_err})");
+                            set_deploy_transfer_finished(false, msg.clone(), cx);
+                            record_transfer_log(
+                                "Batch Upload (failed)",
+                                &server,
+                                &format!("{total} files"),
+                                false,
+                                format!("Batch Upload to {server} finished with {failed} failure(s): {}", errors.join("; ")),
+                                cx,
+                            );
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<DeployNotification>(),
+                                    format!("Batch Upload to {server} had {failed} failure(s)"),
+                                ),
+                                cx,
+                            );
+                        }
 
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| {
-                                match result {
-                                    Ok(msg) => panel.saved_message = Some(msg),
-                                    Err(err) => panel.saved_message = Some(format!("upload error: {err}")),
-                                }
-                                cx.notify();
-                            })
-                            .log_err();
+                        if cx.has_global::<DeployShared>() {
+                            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        if failed == 0 {
+                                            panel.saved_message = Some(format!("Uploaded {uploaded} files to {server}"));
+                                        } else {
+                                            panel.saved_message = Some(format!("upload error: {failed} of {total} files failed"));
+                                        }
+                                        cx.notify();
+                                    })
+                                    .log_err();
+                            }
+                        }
                     }
                 }
-            })
-            .log_err();
-    })
-    .detach();
+            }).ok();
+        }
+    }).detach();
 }
 
 pub fn execute_deploy_batch_download(
@@ -5864,21 +6108,36 @@ pub fn execute_deploy_batch_download(
     let server_name = server.clone();
     let root_clone = root.clone();
 
-    set_deploy_transfer_started(format!("Downloading {} file(s) from {}…", count, server), cx);
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<DeployProgressEvent>();
+
+    let initial_msg = format!("Downloading {} file(s) from {}…", count, server);
+    set_deploy_transfer_started(initial_msg.clone(), cx);
 
     workspace.show_toast(
         Toast::new(
             NotificationId::unique::<DeployNotification>(),
-            format!("Downloading {} file(s) from {}…", count, server),
+            initial_msg,
         )
         .autohide(),
         cx,
     );
 
-    let task: Task<Result<String, String>> = cx.background_spawn(async move {
+    let tx_worker = tx.clone();
+    std::thread::spawn(move || {
         let mut downloaded = 0;
+        let mut failed = 0;
         let mut errors = Vec::new();
-        for (abs, rel) in files {
+        let total = files.len();
+
+        for (i, (abs, rel)) in files.into_iter().enumerate() {
+            let index = i + 1;
+            let _ = tx_worker.unbounded_send(DeployProgressEvent::FileStarting {
+                index,
+                total,
+                rel_path: rel.clone(),
+                server: server_clone.clone(),
+            });
+
             let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
             cmd.current_dir(&root_clone)
                 .arg("download")
@@ -5888,78 +6147,166 @@ pub fn execute_deploy_batch_download(
                 .arg(&rel)
                 .arg("--to")
                 .arg(&abs);
+
             match cmd.output() {
-                Ok(out) if out.status.success() => downloaded += 1,
+                Ok(out) if out.status.success() => {
+                    downloaded += 1;
+                    let _ = tx_worker.unbounded_send(DeployProgressEvent::FileCompleted {
+                        index,
+                        total,
+                        rel_path: rel,
+                        server: server_clone.clone(),
+                        success: true,
+                        error: None,
+                    });
+                }
                 Ok(out) => {
+                    failed += 1;
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     let err_display = if err.is_empty() {
-                        String::from_utf8_lossy(&out.stdout).trim().to_string()
+                        let out_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if out_str.is_empty() {
+                            format!("exit {}", out.status.code().unwrap_or(1))
+                        } else {
+                            out_str
+                        }
                     } else {
                         err
                     };
                     errors.push(format!("{rel}: {err_display}"));
+                    let _ = tx_worker.unbounded_send(DeployProgressEvent::FileCompleted {
+                        index,
+                        total,
+                        rel_path: rel,
+                        server: server_clone.clone(),
+                        success: false,
+                        error: Some(err_display),
+                    });
                 }
-                Err(e) => errors.push(format!("{rel}: {e}")),
+                Err(e) => {
+                    failed += 1;
+                    let err_display = e.to_string();
+                    errors.push(format!("{rel}: {err_display}"));
+                    let _ = tx_worker.unbounded_send(DeployProgressEvent::FileCompleted {
+                        index,
+                        total,
+                        rel_path: rel,
+                        server: server_clone.clone(),
+                        success: false,
+                        error: Some(err_display),
+                    });
+                }
             }
         }
-        if errors.is_empty() {
-            Ok(format!("Downloaded {} file(s) from {}", downloaded, server_clone))
-        } else {
-            Err(format!(
-                "Downloaded {}/{} file(s) from {}, errors: {}",
-                downloaded,
-                count,
-                server_clone,
-                errors.join("; ")
-            ))
-        }
+
+        let _ = tx_worker.unbounded_send(DeployProgressEvent::Finished {
+            total,
+            uploaded: downloaded,
+            failed,
+            server: server_clone,
+            errors,
+        });
     });
 
     cx.spawn(async move |workspace, cx| {
-        let result = task.await;
-        workspace
-            .update(cx, |workspace, cx| {
-                match &result {
-                    Ok(msg) => {
-                        set_deploy_transfer_finished(true, msg.clone(), cx);
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<DeployNotification>(),
-                                msg.clone(),
-                            )
-                            .autohide(),
+        while let Some(event) = rx.next().await {
+            workspace.update(cx, |workspace, cx| {
+                match event {
+                    DeployProgressEvent::FileStarting { index, total, rel_path, server } => {
+                        let file_name = Path::new(&rel_path).file_name().and_then(|f| f.to_str()).unwrap_or(&rel_path);
+                        let progress_msg = format!("[{index}/{total}] Downloading {file_name} from {server}…");
+                        set_deploy_transfer_started(progress_msg, cx);
+                        record_transfer_log(
+                            "Batch Download",
+                            &server,
+                            &rel_path,
+                            true,
+                            format!("[{index}/{total}] Downloading {rel_path} from {server}…"),
                             cx,
                         );
                     }
-                    Err(err) => {
-                        set_deploy_transfer_finished(false, format!("Download failed: {err}"), cx);
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<DeployNotification>(),
-                                format!("Download from {} failed: {}", server_name, err),
-                            ),
-                            cx,
-                        );
+                    DeployProgressEvent::FileCompleted { index: _, total: _, rel_path, server, success, error } => {
+                        if success {
+                            record_transfer_log(
+                                "Batch Download",
+                                &server,
+                                &rel_path,
+                                true,
+                                format!("downloaded {rel_path} (OK)"),
+                                cx,
+                            );
+                        } else {
+                            let err_msg = error.unwrap_or_else(|| "unknown error".to_string());
+                            record_transfer_log(
+                                "Batch Download (failed)",
+                                &server,
+                                &rel_path,
+                                false,
+                                format!("FAILED {rel_path}: {err_msg}"),
+                                cx,
+                            );
+                        }
                     }
-                }
+                    DeployProgressEvent::Finished { total, uploaded, failed, server, errors } => {
+                        if failed == 0 {
+                            let msg = format!("✓ Downloaded all {uploaded} file(s) from {server}");
+                            set_deploy_transfer_finished(true, msg.clone(), cx);
+                            record_transfer_log(
+                                "Batch Download",
+                                &server,
+                                &format!("{total} files"),
+                                true,
+                                format!("Batch Download from {server} completed successfully ({uploaded} files)"),
+                                cx,
+                            );
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<DeployNotification>(),
+                                    msg.clone(),
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        } else {
+                            let first_err = errors.first().cloned().unwrap_or_default();
+                            let msg = format!("⚠ Download failed: {failed} of {total} failed ({first_err})");
+                            set_deploy_transfer_finished(false, msg.clone(), cx);
+                            record_transfer_log(
+                                "Batch Download (failed)",
+                                &server,
+                                &format!("{total} files"),
+                                false,
+                                format!("Batch Download from {server} finished with {failed} failure(s): {}", errors.join("; ")),
+                                cx,
+                            );
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<DeployNotification>(),
+                                    format!("Batch Download from {server} had {failed} failure(s)"),
+                                ),
+                                cx,
+                            );
+                        }
 
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| {
-                                match result {
-                                    Ok(msg) => panel.saved_message = Some(msg),
-                                    Err(err) => panel.saved_message = Some(format!("download error: {err}")),
-                                }
-                                cx.notify();
-                            })
-                            .log_err();
+                        if cx.has_global::<DeployShared>() {
+                            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        if failed == 0 {
+                                            panel.saved_message = Some(format!("Downloaded {uploaded} files from {server}"));
+                                        } else {
+                                            panel.saved_message = Some(format!("download error: {failed} of {total} files failed"));
+                                        }
+                                        cx.notify();
+                                    })
+                                    .log_err();
+                            }
+                        }
                     }
                 }
-            })
-            .log_err();
-    })
-    .detach();
+            }).ok();
+        }
+    }).detach();
 }
 
 pub fn execute_deploy_compare(
@@ -13772,90 +14119,7 @@ impl PhpPanel {
                     return;
                 }
 
-                let root_clone = root.clone();
-                let server_clone = server.clone();
-                let count = open_files.len();
-
-                set_deploy_transfer_started(format!("Uploading {} open file(s) to {}…", count, server_clone), cx);
-
-                workspace.show_toast(
-                    Toast::new(
-                        NotificationId::unique::<DeployNotification>(),
-                        format!("Uploading {} open file(s) to {}…", count, server_clone),
-                    )
-                    .autohide(),
-                    cx,
-                );
-
-                let task: Task<Result<String, String>> = cx.background_spawn(async move {
-                    let mut uploaded = 0;
-                    let mut errors = Vec::new();
-                    for (abs, rel) in open_files {
-                        let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
-                        cmd.current_dir(&root_clone)
-                            .arg("upload")
-                            .arg("--server")
-                            .arg(&server_clone)
-                            .arg("--path")
-                            .arg(&rel)
-                            .arg("--from")
-                            .arg(&abs);
-                        match cmd.output() {
-                            Ok(out) if out.status.success() => uploaded += 1,
-                            Ok(out) => {
-                                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                                errors.push(format!("{rel}: {err}"));
-                            }
-                            Err(e) => errors.push(format!("{rel}: {e}")),
-                        }
-                    }
-                    if errors.is_empty() {
-                        Ok(format!("uploaded {uploaded} open file(s) to {server_clone}"))
-                    } else {
-                        Err(format!("uploaded {uploaded}/{count} files, errors: {}", errors.join("; ")))
-                    }
-                });
-
-                cx.spawn(async move |workspace, cx| {
-                    let result = task.await;
-                    workspace.update(cx, |workspace, cx| {
-                        match &result {
-                            Ok(msg) => {
-                                set_deploy_transfer_finished(true, msg.clone(), cx);
-                                workspace.show_toast(
-                                    Toast::new(
-                                        NotificationId::unique::<DeployNotification>(),
-                                        msg.clone(),
-                                    )
-                                    .autohide(),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                set_deploy_transfer_finished(false, format!("Upload open files failed: {err}"), cx);
-                                workspace.show_toast(
-                                    Toast::new(
-                                        NotificationId::unique::<DeployNotification>(),
-                                        format!("Upload open files failed: {err}"),
-                                    ),
-                                    cx,
-                                );
-                            }
-                        }
-
-                        if cx.has_global::<DeployShared>() {
-                            if let Some(panel) = cx.global::<DeployShared>().panel.clone().and_then(|p| p.upgrade()) {
-                                panel.update(cx, |panel, cx| {
-                                    match result {
-                                        Ok(msg) => panel.saved_message = Some(msg),
-                                        Err(err) => panel.saved_message = Some(err),
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }
-                    }).log_err();
-                }).detach();
+                execute_deploy_batch_upload(workspace, root, server, open_files, cx);
             });
             workspace.register_action(|workspace, action: &StartSshSession, _window, cx| {
                 let root = if cx.has_global::<DeployShared>() {
