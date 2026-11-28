@@ -1,7 +1,7 @@
 use askpass::AskPassDelegate;
 use git::repository::{CommitSummary, PushOptions, UpstreamTracking};
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Task,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, SharedString, Task,
     Window, div, rems,
 };
 use git_ui_core::askpass_modal::AskPassModal;
@@ -9,7 +9,7 @@ use project::git_store::Repository;
 use time::OffsetDateTime;
 use ui::{
     Banner, Button, ButtonStyle, Color, Headline, HeadlineSize, Icon, IconName, IconSize, Label,
-    LabelSize, Severity, Tooltip, prelude::*,
+    LabelSize, Severity, TintColor, Tooltip, prelude::*,
 };
 use workspace::{ModalView, Workspace};
 
@@ -127,8 +127,20 @@ impl PushDialog {
             }
         };
 
+        let remote_for_fetch = remote_name.to_string();
+        let work_dir = repository.read(cx).work_directory_abs_path.to_path_buf();
+
         let receiver = repository.update(cx, |repository, _| repository.upstream_commits(100));
         let load_task = cx.spawn_in(window, async move |this, cx| {
+            if !remote_for_fetch.is_empty() && remote_for_fetch != "(detached HEAD)" {
+                let _ = cx.background_executor().spawn(async move {
+                    std::process::Command::new("git")
+                        .current_dir(&work_dir)
+                        .args(["fetch", &remote_for_fetch, "--prune"])
+                        .output()
+                }).await;
+            }
+
             let result = receiver.await;
             this.update_in(cx, |this, _window, cx| {
                 this.loading = false;
@@ -237,6 +249,160 @@ impl PushDialog {
             .ok();
         })
         .detach();
+    }
+
+    fn force_push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_branch || !self.state.begin_push() {
+            return;
+        }
+        cx.notify();
+
+        let askpass = self.askpass_delegate(window, cx);
+        let options = Some(PushOptions::Force);
+        let branch_name = self.branch_name.clone();
+        let remote_branch_name = self.remote_branch_name.clone();
+        let remote_name = self.remote_name.clone();
+        let repository = self.repository.clone();
+
+        let receiver = repository.update(cx, move |repository, cx| {
+            repository.push(
+                branch_name,
+                remote_branch_name,
+                remote_name,
+                options,
+                askpass,
+                cx,
+            )
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(Ok(_)) => {
+                        this.state.succeed();
+                        cx.emit(DismissEvent);
+                    }
+                    Ok(Err(error)) => {
+                        this.state.fail(format!("{error:#}"));
+                    }
+                    Err(error) => {
+                        this.state.fail(format!("{error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn update_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_branch || !self.state.begin_push() {
+            return;
+        }
+        cx.notify();
+
+        let remote = self.remote_name.to_string();
+        let branch = self.remote_branch_name.to_string();
+        let work_dir = self.repository.read(cx).work_directory_abs_path.to_path_buf();
+        let repo = self.repository.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let output = cx.background_executor().spawn(async move {
+                std::process::Command::new("git")
+                    .current_dir(&work_dir)
+                    .args(["pull", &remote, &branch, "--no-rebase", "--allow-unrelated-histories", "--no-edit"])
+                    .output()
+            }).await;
+
+            this.update_in(cx, |this, window, cx| {
+                match output {
+                    Ok(out) if out.status.success() => {
+                        this.state = PushDialogState::Idle;
+                        repo.update(cx, |repo, cx| repo.refresh(cx));
+                        this.reload_commits(window, cx);
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let msg = if err.is_empty() {
+                            String::from_utf8_lossy(&out.stdout).trim().to_string()
+                        } else {
+                            err
+                        };
+                        this.state.fail(format!("Update (Merge) failed: {msg}"));
+                    }
+                    Err(e) => {
+                        this.state.fail(format!("Update failed: {e}"));
+                    }
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn update_rebase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_branch || !self.state.begin_push() {
+            return;
+        }
+        cx.notify();
+
+        let remote = self.remote_name.to_string();
+        let branch = self.remote_branch_name.to_string();
+        let work_dir = self.repository.read(cx).work_directory_abs_path.to_path_buf();
+        let repo = self.repository.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let output = cx.background_executor().spawn(async move {
+                std::process::Command::new("git")
+                    .current_dir(&work_dir)
+                    .args(["pull", &remote, &branch, "--rebase"])
+                    .output()
+            }).await;
+
+            this.update_in(cx, |this, window, cx| {
+                match output {
+                    Ok(out) if out.status.success() => {
+                        this.state = PushDialogState::Idle;
+                        repo.update(cx, |repo, cx| repo.refresh(cx));
+                        this.reload_commits(window, cx);
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let msg = if err.is_empty() {
+                            String::from_utf8_lossy(&out.stdout).trim().to_string()
+                        } else {
+                            err
+                        };
+                        this.state.fail(format!("Update (Rebase) failed: {msg}"));
+                    }
+                    Err(e) => {
+                        this.state.fail(format!("Update failed: {e}"));
+                    }
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn reload_commits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.load_error = None;
+        let receiver = self.repository.update(cx, |repository, _| repository.upstream_commits(100));
+        let load_task = cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            this.update_in(cx, |this, _window, cx| {
+                this.loading = false;
+                match result {
+                    Ok(Ok(commits)) => this.commits = commits,
+                    Ok(Err(error)) => this.load_error = Some(format!("{error:#}").into()),
+                    Err(error) => this.load_error = Some(format!("{error}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self._load_task = load_task;
     }
 
     fn cancel(&mut self, _: &menu::Cancel, _window: &mut Window, cx: &mut Context<Self>) {
@@ -393,11 +559,64 @@ impl Render for PushDialog {
                     }),
             )
             .when_some(self.state.error().map(ToOwned::to_owned), |this, error| {
-                this.child(div().px_3().pb_2().child(
-                    Label::new(error)
-                        .size(LabelSize::Small)
-                        .color(Color::Error),
-                ))
+                let is_rejected = error.contains("[rejected]")
+                    || error.contains("fetch first")
+                    || error.contains("non-fast-forward")
+                    || error.contains("Updates were rejected")
+                    || error.contains("failed to push some refs");
+
+                this.child(
+                    v_flex()
+                        .px_3()
+                        .pb_2()
+                        .gap_1p5()
+                        .child(
+                            Label::new(error.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Error),
+                        )
+                        .when(is_rejected, |this| {
+                            this.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        Label::new("Resolve:")
+                                            .size(LabelSize::Small)
+                                            .weight(FontWeight::SEMIBOLD)
+                                            .color(Color::Default),
+                                    )
+                                    .child(
+                                        Button::new("push-update-merge-btn", "Update (Merge)")
+                                            .style(ButtonStyle::Filled)
+                                            .size(ButtonSize::Compact)
+                                            .tooltip(Tooltip::text("git pull --no-rebase"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.update_merge(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("push-update-rebase-btn", "Update (Rebase)")
+                                            .style(ButtonStyle::Filled)
+                                            .size(ButtonSize::Compact)
+                                            .tooltip(Tooltip::text("git pull --rebase"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.update_rebase(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("push-force-push-error-btn", "Force Push")
+                                            .style(ButtonStyle::Tinted(TintColor::Error))
+                                            .size(ButtonSize::Compact)
+                                            .tooltip(Tooltip::text("git push --force-with-lease"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.force_push(window, cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
             })
             .child(
                 h_flex()
@@ -413,6 +632,16 @@ impl Render for PushDialog {
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 let _ = this;
                                 cx.emit(DismissEvent);
+                            })),
+                    )
+                    .child(
+                        Button::new("push-dialog-force-push", "Force Push")
+                            .style(ButtonStyle::Subtle)
+                            .loading(pushing)
+                            .disabled(pushing || !self.has_branch)
+                            .tooltip(Tooltip::text("git push --force-with-lease"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.force_push(window, cx);
                             })),
                     )
                     .child(

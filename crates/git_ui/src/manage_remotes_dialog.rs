@@ -292,6 +292,7 @@ impl ManageRemotesDialog {
         let prev_name = self.selected_index
             .and_then(|ix| self.remotes.get(ix))
             .map(|r| r.name.clone());
+        let repo_handle = self.repository.clone();
 
         self.edit_mode = EditMode::None;
         self.error_message = None;
@@ -305,6 +306,59 @@ impl ManageRemotesDialog {
                                 .current_dir(&dir)
                                 .args(["remote", "add", &name, &url])
                                 .output();
+
+                            // Immediately fetch remote references
+                            let _ = std::process::Command::new("git")
+                                .current_dir(&dir)
+                                .args(["fetch", &name, "--prune"])
+                                .output();
+
+                            // Automatically configure upstream tracking for the current branch
+                            if let Ok(out) = std::process::Command::new("git")
+                                .current_dir(&dir)
+                                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                                .output()
+                            {
+                                let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if !branch.is_empty() && branch != "HEAD" {
+                                    let has_remote_branch = std::process::Command::new("git")
+                                        .current_dir(&dir)
+                                        .args(["rev-parse", "--verify", &format!("refs/remotes/{name}/{branch}")])
+                                        .output()
+                                        .map(|o| o.status.success())
+                                        .unwrap_or(false);
+
+                                    if has_remote_branch {
+                                        let _ = std::process::Command::new("git")
+                                            .current_dir(&dir)
+                                            .args(["branch", "--set-upstream-to", &format!("{name}/{branch}"), &branch])
+                                            .output();
+
+                                        let ahead = std::process::Command::new("git")
+                                            .current_dir(&dir)
+                                            .args(["rev-list", "--count", &format!("{name}/{branch}..HEAD")])
+                                            .output()
+                                            .ok()
+                                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+                                            .unwrap_or(0);
+
+                                        let behind = std::process::Command::new("git")
+                                            .current_dir(&dir)
+                                            .args(["rev-list", "--count", &format!("HEAD..{name}/{branch}")])
+                                            .output()
+                                            .ok()
+                                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+                                            .unwrap_or(0);
+
+                                        if ahead == 0 && behind > 0 {
+                                            let _ = std::process::Command::new("git")
+                                                .current_dir(&dir)
+                                                .args(["merge", "--ff-only", &format!("{name}/{branch}")])
+                                                .output();
+                                        }
+                                    }
+                                }
+                            }
                         }
                         EditMode::Editing => {
                             let old_name = prev_name.unwrap_or_else(|| name.clone());
@@ -318,10 +372,20 @@ impl ManageRemotesDialog {
                                 .current_dir(&dir)
                                 .args(["remote", "set-url", &name, &url])
                                 .output();
+                            let _ = std::process::Command::new("git")
+                                .current_dir(&dir)
+                                .args(["fetch", &name, "--prune"])
+                                .output();
                         }
                         EditMode::None => {}
                     }
                 }).await;
+            }
+
+            if let Some(repo) = repo_handle {
+                this.update_in(cx, |_this, _window, cx| {
+                    repo.update(cx, |repo, cx| repo.refresh(cx));
+                }).ok();
             }
 
             this.update_in(cx, |this, window, cx| {
@@ -334,6 +398,62 @@ impl ManageRemotesDialog {
         self.edit_mode = EditMode::None;
         self.error_message = None;
         cx.notify();
+    }
+
+    fn on_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let work_dir = self.work_dir.clone();
+        let repo = self.repository.clone();
+
+        cx.spawn_in(window, async move |_this, cx| {
+            if let Some(dir) = work_dir {
+                cx.background_executor().spawn(async move {
+                    let _ = std::process::Command::new("git")
+                        .current_dir(&dir)
+                        .args(["fetch", "--all", "--prune"])
+                        .output();
+
+                    if let Ok(out) = std::process::Command::new("git")
+                        .current_dir(&dir)
+                        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                        .output()
+                    {
+                        let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !branch.is_empty() && branch != "HEAD" {
+                            let has_upstream = std::process::Command::new("git")
+                                .current_dir(&dir)
+                                .args(["rev-parse", "--verify", "@{upstream}"])
+                                .output()
+                                .map(|o| o.status.success())
+                                .unwrap_or(false);
+
+                            if !has_upstream {
+                                let has_origin = std::process::Command::new("git")
+                                    .current_dir(&dir)
+                                    .args(["rev-parse", "--verify", &format!("refs/remotes/origin/{branch}")])
+                                    .output()
+                                    .map(|o| o.status.success())
+                                    .unwrap_or(false);
+
+                                if has_origin {
+                                    let _ = std::process::Command::new("git")
+                                        .current_dir(&dir)
+                                        .args(["branch", "--set-upstream-to", &format!("origin/{branch}"), &branch])
+                                        .output();
+                                }
+                            }
+                        }
+                    }
+                }).await;
+            }
+
+            if let Some(repo) = repo {
+                cx.update(|_window, cx| {
+                    repo.update(cx, |repo, cx| repo.refresh(cx));
+                }).ok();
+            }
+        }).detach();
+
+        cx.emit(DismissEvent);
     }
 
     fn close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -672,7 +792,7 @@ impl Render for ManageRemotesDialog {
                     .child(
                         Button::new("remotes-ok-btn", "OK")
                             .style(ButtonStyle::Filled)
-                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.on_ok(window, cx))),
                     ),
             )
     }

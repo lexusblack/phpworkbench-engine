@@ -2269,13 +2269,26 @@ impl GitRepository for RealGitRepository {
         let git = self.git_binary();
         self.executor
             .spawn(async move {
-                if git
+                let rev_spec = if git
                     .run(&["rev-parse", "--verify", "@{upstream}"])
                     .await
-                    .is_err()
+                    .is_ok()
                 {
+                    "@{upstream}..HEAD".to_string()
+                } else if let Ok(branch_out) = git.run(&["rev-parse", "--abbrev-ref", "HEAD"]).await {
+                    let branch = branch_out.trim();
+                    if !branch.is_empty() && branch != "HEAD" {
+                        if git.run(&["rev-parse", "--verify", &format!("refs/remotes/origin/{branch}")]).await.is_ok() {
+                            format!("origin/{branch}..HEAD")
+                        } else {
+                            "HEAD".to_string()
+                        }
+                    } else {
+                        "HEAD".to_string()
+                    }
+                } else {
                     return Ok(Vec::new());
-                }
+                };
 
                 let limit = limit.to_string();
                 let output = git
@@ -2284,7 +2297,7 @@ impl GitRepository for RealGitRepository {
                         "-n",
                         limit.as_str(),
                         "--format=%H%x1f%s%x1f%an%x1f%ct%x1f%P",
-                        "@{upstream}..HEAD",
+                        &rev_spec,
                         "--",
                     ])
                     .await?;
