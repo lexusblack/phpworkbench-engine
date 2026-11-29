@@ -759,8 +759,8 @@ impl GitHeaderEntry {
             Section::Conflict => {
                 repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path)
             }
-            Section::Tracked => !status.is_created(),
-            Section::New => status.is_created(),
+            Section::Tracked => !status.is_untracked(),
+            Section::New => status.is_untracked(),
             // Conflicted files render only under the Conflict section, so the
             // Staged/Unstaged bulk operations must not sweep them up: "Unstage
             // All" would silently un-resolve conflicts, and "Stage All" would
@@ -1968,7 +1968,7 @@ impl GitPanel {
                         }
                     } else if repo.had_conflict_on_last_merge_head_change(&repo_path) {
                         Section::Conflict
-                    } else if status.is_created() {
+                    } else if status.is_untracked() {
                         Section::New
                     } else {
                         Section::Tracked
@@ -4127,6 +4127,25 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_changes_internal(options, false, window, cx);
+    }
+
+    pub(crate) fn commit_and_push_changes(
+        &mut self,
+        options: CommitOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_changes_internal(options, true, window, cx);
+    }
+
+    fn commit_changes_internal(
+        &mut self,
+        options: CommitOptions,
+        and_push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
@@ -4205,6 +4224,9 @@ impl GitPanel {
                                 .update(cx, |editor, cx| editor.clear(window, cx));
                             this.original_commit_message = None;
                             this.serialize(cx);
+                        }
+                        if and_push {
+                            window.dispatch_action(Box::new(crate::push_dialog::OpenPushDialog), cx);
                         }
                     }
                     Err(e) => this.show_error_toast("commit", e, cx),
@@ -5735,9 +5757,6 @@ impl GitPanel {
             Some((entry.repo_path.clone(), self.section_for_entry_index(index)))
         });
         let bulk_staging = self.bulk_staging.take();
-        let last_staged_path_prev_index = bulk_staging
-            .as_ref()
-            .and_then(|op| self.entry_by_path(&op.anchor));
 
         let active_repository = self.project.read(cx).active_repository(cx);
         if active_repository != self.active_repository {
@@ -5829,7 +5848,7 @@ impl GitPanel {
         for status_entry in repo.cached_status() {
             self.changes_count += 1;
             let is_conflict = repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path);
-            let is_new = status_entry.status.is_created();
+            let is_new = status_entry.status.is_untracked();
             let staging = status_entry.status.staging();
 
             if let Some(pending) = repo.pending_ops_for_path(&status_entry.repo_path)
@@ -6090,8 +6109,7 @@ impl GitPanel {
             .as_ref()
             .filter(|op| op.repo_id == repo.id)
             .and_then(|op| self.entry_by_path(&op.anchor));
-        if bulk_staging_anchor_new_index == last_staged_path_prev_index
-            && let Some(index) = bulk_staging_anchor_new_index
+        if let Some(index) = bulk_staging_anchor_new_index
             && let Some(entry) = self.entries.get(index)
             && let Some(entry) = entry.status_entry()
             && GitPanel::stage_status_for_entry(entry, &repo)
@@ -7354,6 +7372,7 @@ impl GitPanel {
 
         h_flex()
             .id("commit-wrapper")
+            .gap_1p5()
             .on_hover(cx.listener(move |this, hovered, _, cx| {
                 this.show_placeholders =
                     *hovered && !this.has_staged_changes() && !this.has_unstaged_conflicts();
@@ -7410,6 +7429,25 @@ impl GitPanel {
                 )
                 .into_any_element(),
             ))
+            .child(
+                Button::new("commit-and-push-button", "Commit and Push…")
+                    .style(ButtonStyle::Filled)
+                    .layer(ElevationIndex::ModalSurface)
+                    .disabled(!can_commit || self.modal_open)
+                    .tooltip(Tooltip::text("Commit staged changes and open Push dialog (PhpStorm style)"))
+                    .on_click({
+                        let git_panel = cx.weak_entity();
+                        move |_, window, cx| {
+                            telemetry::event!("Git Committed and Push", source = "Git Panel");
+                            git_panel
+                                .update(cx, |git_panel, cx| {
+                                    let options = git_panel.commit_options();
+                                    git_panel.commit_and_push_changes(options, window, cx);
+                                })
+                                .ok();
+                        }
+                    }),
+            )
     }
 
     fn render_pending_amend(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -13617,8 +13655,8 @@ mod tests {
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
             ],
@@ -13664,9 +13702,8 @@ mod tests {
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Header(GitHeaderEntry { header: Section::Tracked }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
+                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
@@ -16301,47 +16338,7 @@ mod tests {
             ],
         );
 
-        // Staging from an untracked row must leave the tracked section alone.
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(4);
-            panel.stage_section(&git::StageSection, window, cx);
-        });
-
-        cx.read(|cx| {
-            project
-                .read(cx)
-                .worktrees(cx)
-                .next()
-                .unwrap()
-                .read(cx)
-                .as_local()
-                .unwrap()
-                .scan_complete()
-        })
-        .await;
-
-        cx.executor().run_until_parked();
-
-        let handle = cx.update_window_entity(&panel, |panel, _, _| {
-            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
-        });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
-        handle.await;
-
-        let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
-        #[rustfmt::skip]
-        pretty_assertions::assert_matches!(
-            entries.as_slice(),
-            &[
-                Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-            ],
-        );
-
+        // Staging from a tracked row must leave the untracked section alone.
         panel.update_in(cx, |panel, window, cx| {
             panel.selected_entry = Some(1);
             panel.stage_section(&git::StageSection, window, cx);
@@ -16377,6 +16374,45 @@ mod tests {
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Header(GitHeaderEntry { header: Section::New }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+            ],
+        );
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_entry = Some(4);
+            panel.stage_section(&git::StageSection, window, cx);
+        });
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+
+        cx.executor().run_until_parked();
+
+        let handle = cx.update_window_entity(&panel, |panel, _, _| {
+            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+        });
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        handle.await;
+
+        let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
+        #[rustfmt::skip]
+        pretty_assertions::assert_matches!(
+            entries.as_slice(),
+            &[
+                Header(GitHeaderEntry { header: Section::Tracked }),
+                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
             ],
@@ -16385,7 +16421,7 @@ mod tests {
         // Unstaging is likewise section-scoped, and unlike the header checkbox it
         // has a fixed direction rather than toggling.
         panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(4);
+            panel.selected_entry = Some(1);
             panel.unstage_section(&git::UnstageSection, window, cx);
         });
 
@@ -16416,8 +16452,8 @@ mod tests {
             entries.as_slice(),
             &[
                 Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
@@ -16426,7 +16462,7 @@ mod tests {
 
         // Re-issuing the same direction is idempotent, where a toggle would flip back.
         panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(4);
+            panel.selected_entry = Some(1);
             panel.unstage_section(&git::UnstageSection, window, cx);
         });
 
@@ -16457,8 +16493,8 @@ mod tests {
             entries.as_slice(),
             &[
                 Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
