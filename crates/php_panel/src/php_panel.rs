@@ -4466,9 +4466,13 @@ pub fn record_transfer_log(
         });
         None
     };
-    if let Some(panel) = ftp.and_then(|p| p.upgrade()) {
-        panel.update(cx, |_, cx| {
-            cx.notify();
+    if let Some(ftp_weak) = ftp {
+        cx.defer(move |cx| {
+            if let Some(panel) = ftp_weak.upgrade() {
+                panel.update(cx, |_, cx| {
+                    cx.notify();
+                });
+            }
         });
     }
 }
@@ -4505,15 +4509,24 @@ pub fn set_deploy_transfer_started(message: String, cx: &mut App) {
                 cx.notify();
             });
         }
-        if let Some(panel) = panel.and_then(|p| p.upgrade()) {
-            panel.update(cx, |panel, cx| {
-                panel.saved_message = Some(message);
-                cx.notify();
+        if let Some(panel_weak) = panel {
+            let msg = message.clone();
+            cx.defer(move |cx| {
+                if let Some(panel) = panel_weak.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel.saved_message = Some(msg);
+                        cx.notify();
+                    });
+                }
             });
         }
-        if let Some(ftp) = ftp.and_then(|p| p.upgrade()) {
-            ftp.update(cx, |_, cx| {
-                cx.notify();
+        if let Some(ftp_weak) = ftp {
+            cx.defer(move |cx| {
+                if let Some(ftp) = ftp_weak.upgrade() {
+                    ftp.update(cx, |_, cx| {
+                        cx.notify();
+                    });
+                }
             });
         }
     } else {
@@ -4575,15 +4588,24 @@ pub fn set_deploy_transfer_finished(success: bool, message: String, cx: &mut App
                 }
             });
         }
-        if let Some(panel) = panel.and_then(|p| p.upgrade()) {
-            panel.update(cx, |panel, cx| {
-                panel.saved_message = Some(message);
-                cx.notify();
+        if let Some(panel_weak) = panel {
+            let msg = message.clone();
+            cx.defer(move |cx| {
+                if let Some(panel) = panel_weak.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel.saved_message = Some(msg);
+                        cx.notify();
+                    });
+                }
             });
         }
-        if let Some(ftp) = ftp.and_then(|p| p.upgrade()) {
-            ftp.update(cx, |_, cx| {
-                cx.notify();
+        if let Some(ftp_weak) = ftp {
+            cx.defer(move |cx| {
+                if let Some(ftp) = ftp_weak.upgrade() {
+                    ftp.update(cx, |_, cx| {
+                        cx.notify();
+                    });
+                }
             });
         }
     } else {
@@ -4644,9 +4666,14 @@ pub fn set_active_deployment_server(name: Option<String>, cx: &mut App) {
         root,
     });
 
-    if let Some(panel) = panel.and_then(|p| p.upgrade()) {
-        panel.update(cx, |panel, cx| {
-            panel.set_active_server_from_status_bar(name.clone(), cx);
+    if let Some(panel_weak) = panel {
+        let name_clone = name.clone();
+        cx.defer(move |cx| {
+            if let Some(panel) = panel_weak.upgrade() {
+                panel.update(cx, |panel, cx| {
+                    panel.set_active_server_from_status_bar(name_clone, cx);
+                });
+            }
         });
     }
 
@@ -14695,21 +14722,36 @@ impl PhpPanel {
     }
 
     fn sync_server(&mut self, name: String, root: PathBuf, cx: &mut Context<Self>) {
+        self.sync_server_path(name, None, root, cx);
+    }
+
+    fn sync_server_path(&mut self, name: String, path: Option<String>, root: PathBuf, cx: &mut Context<Self>) {
         if matches!(self.sync_status.get(&name), Some(SyncStatus::Syncing)) {
             return;
         }
-        set_deploy_transfer_started(format!("Syncing with {name}…"), cx);
+        let desc = match &path {
+            Some(p) if !p.is_empty() && p != "." && p != "/" => format!("Syncing {p} with {name}…"),
+            _ => format!("Syncing with {name}…"),
+        };
+        set_deploy_transfer_started(desc, cx);
         self.sync_status.insert(name.clone(), SyncStatus::Syncing);
         cx.notify();
 
         let server_name = name.clone();
+        let subpath = path.clone();
         let task = cx.background_spawn(async move {
-            let output = std::process::Command::new(resolve_helper_tool("php-deploy"))
-                .arg("sync")
+            let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
+            cmd.arg("sync")
                 .arg("--server")
                 .arg(&name)
-                .current_dir(&root)
-                .output();
+                .current_dir(&root);
+            if let Some(p) = &subpath {
+                let clean = p.trim_start_matches('/');
+                if !clean.is_empty() && clean != "." {
+                    cmd.arg("--path").arg(clean);
+                }
+            }
+            let output = cmd.output();
 
             match output {
                 Ok(output) if output.status.success() => Ok(()),
@@ -16420,6 +16462,7 @@ impl PhpPanel {
             // 10. Sync With Local...
             {
                 let s = s_name.clone();
+                let p = path.clone();
                 let r = r_opt.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
@@ -16429,7 +16472,7 @@ impl PhpPanel {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
                                     if let Some(root) = r.clone() {
-                                        panel.sync_server(s.clone(), root, cx);
+                                        panel.sync_server_path(s.clone(), Some(p.clone()), root, cx);
                                     }
                                 });
                             }
@@ -16580,7 +16623,14 @@ impl PhpPanel {
                 Ok(if trimmed.is_empty() { format!("uploaded to {r_path}") } else { trimmed.to_string() })
             } else {
                 let err = String::from_utf8_lossy(&output.stderr);
-                Err(err.trim().to_string())
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let message = err
+                    .lines()
+                    .chain(stdout.lines())
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().to_string())
+                    .unwrap_or_else(|| "upload failed".to_string());
+                Err(message)
             }
         });
 
@@ -16612,7 +16662,7 @@ impl PhpPanel {
         &mut self,
         server: String,
         remote_path: String,
-        _is_dir: bool,
+        is_dir: bool,
         root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
@@ -16628,7 +16678,9 @@ impl PhpPanel {
         let local_dest = root.join(remote_path.trim_start_matches('/'));
 
         let task: Task<Result<String, String>> = cx.background_spawn(async move {
-            if let Some(parent) = local_dest.parent() {
+            if is_dir {
+                let _ = std::fs::create_dir_all(&local_dest);
+            } else if let Some(parent) = local_dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
@@ -16640,13 +16692,23 @@ impl PhpPanel {
                 .arg(&r_path)
                 .arg("--to")
                 .arg(&local_dest);
+            if is_dir {
+                cmd.arg("--recursive");
+            }
 
             let output = cmd.output().map_err(|e| e.to_string())?;
             if output.status.success() {
                 Ok(format!("downloaded {r_path} to local project"))
             } else {
                 let err = String::from_utf8_lossy(&output.stderr);
-                Err(err.trim().to_string())
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let message = err
+                    .lines()
+                    .chain(stdout.lines())
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().to_string())
+                    .unwrap_or_else(|| "download failed".to_string());
+                Err(message)
             }
         });
 
@@ -16765,7 +16827,14 @@ impl PhpPanel {
                 Ok(format!("deleted {r_path} from {s_clone}"))
             } else {
                 let err = String::from_utf8_lossy(&output.stderr);
-                Err(err.trim().to_string())
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let message = err
+                    .lines()
+                    .chain(stdout.lines())
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().to_string())
+                    .unwrap_or_else(|| "upload failed".to_string());
+                Err(message)
             }
         });
 
@@ -16957,7 +17026,14 @@ impl PhpPanel {
                 Ok(())
             } else {
                 let err = String::from_utf8_lossy(&output.stderr);
-                Err(err.trim().to_string())
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let message = err
+                    .lines()
+                    .chain(stdout.lines())
+                    .find(|line| !line.trim().is_empty())
+                    .map(|line| line.trim().to_string())
+                    .unwrap_or_else(|| "upload failed".to_string());
+                Err(message)
             }
         });
 
