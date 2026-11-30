@@ -9480,64 +9480,58 @@ impl GitPanel {
         let repo = self.active_repository.as_ref().map(|r| r.read(cx));
         let work_dir = repo.as_ref().map(|r| r.work_directory_abs_path.clone());
 
-        // Batch detection:
-        // 1. If multiple files are selected (via Shift or Cmd), `entries.len() > 1`.
-        // 2. If checkboxes are used to stage/check multiple files (as in the Commit tool window):
-        //    gather all checked entries in the list.
-        let deploy_entries: Vec<GitStatusEntry> = if entries.len() > 1 {
+        // Target entries detection:
+        // 1. If entries is not empty (one or more items explicitly selected or clicked):
+        //    use those entries directly.
+        // 2. If entries is empty (clicked on a section header or empty area):
+        //    resolve to that section's entries or all checked entries.
+        let deploy_entries: Vec<GitStatusEntry> = if !entries.is_empty() {
             entries
         } else {
-            let checked_entries: Vec<GitStatusEntry> = if let Some(repo) = repo.as_ref() {
+            // If clicked on a section header (e.g. Tracked, Changes, Untracked):
+            let header_section = self
+                .selected_entry
+                .and_then(|ix| self.entries.get(ix))
+                .and_then(|e| match e {
+                    GitListEntry::Header(h) => Some(h.clone()),
+                    _ => None,
+                });
+            if let (Some(header), Some(repo)) = (header_section, repo.as_ref()) {
                 self.entries
                     .iter()
                     .filter_map(|e| e.status_entry())
-                    .filter(|status_entry| {
-                        let repo_path = &status_entry.repo_path;
-                        repo.pending_ops_for_path(repo_path)
-                            .map(|ops| !ops.last_op_errored() && (ops.staging() || ops.staged()))
-                            .or_else(|| {
-                                repo.status_for_path(repo_path)
-                                    .and_then(|status| status.status.staging().as_bool())
-                            })
-                            .or_else(|| status_entry.staging.as_bool())
-                            .unwrap_or(false)
-                    })
+                    .filter(|s| header.contains(s, repo))
                     .cloned()
                     .unique_by(|e| e.repo_path.clone())
                     .collect()
             } else {
-                Vec::new()
-            };
-
-            if checked_entries.len() > 1
-                && (entries.is_empty()
-                    || entries
-                        .first()
-                        .is_some_and(|target| checked_entries.iter().any(|c| c.repo_path == target.repo_path)))
-            {
-                checked_entries
-            } else if entries.is_empty() {
-                // If clicked on a section header (e.g. Tracked, Changes):
-                let header_section = self
-                    .selected_entry
-                    .and_then(|ix| self.entries.get(ix))
-                    .and_then(|e| match e {
-                        GitListEntry::Header(h) => Some(h.clone()),
-                        _ => None,
-                    });
-                if let (Some(header), Some(repo)) = (header_section, repo.as_ref()) {
+                let checked_entries: Vec<GitStatusEntry> = if let Some(repo) = repo.as_ref() {
                     self.entries
                         .iter()
                         .filter_map(|e| e.status_entry())
-                        .filter(|s| header.contains(s, repo))
+                        .filter(|status_entry| {
+                            let repo_path = &status_entry.repo_path;
+                            repo.pending_ops_for_path(repo_path)
+                                .map(|ops| !ops.last_op_errored() && (ops.staging() || ops.staged()))
+                                .or_else(|| {
+                                    repo.status_for_path(repo_path)
+                                        .and_then(|status| status.status.staging().as_bool())
+                                })
+                                .or_else(|| status_entry.staging.as_bool())
+                                .unwrap_or(false)
+                        })
                         .cloned()
                         .unique_by(|e| e.repo_path.clone())
                         .collect()
                 } else {
+                    Vec::new()
+                };
+
+                if !checked_entries.is_empty() {
+                    checked_entries
+                } else {
                     entries
                 }
-            } else {
-                entries
             }
         };
 
