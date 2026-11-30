@@ -16,6 +16,7 @@ use async_tungstenite::tungstenite::Message as WsMessage;
 use futures::{SinkExt as _, StreamExt as _};
 use gpui_tokio::Tokio;
 use editor::{Editor, EditorElement, EditorEvent, EditorStyle, actions as editor_actions};
+use menu;
 use file_icons::FileIcons;
 use gpui::{
     Action, Anchor, AnyWindowHandle, App, AppContext, AsyncWindowContext, Bounds, ClickEvent,
@@ -4955,16 +4956,17 @@ pub struct ChooseServerModal {
     rel_path: String,
     paths: Option<Vec<(String, String)>>,
     servers: Vec<RemoteServer>,
-    selected_index: usize,
-    focus_handle: FocusHandle,
+    selected_name: Option<String>,
+    query_editor: Entity<Editor>,
+    _query_sub: Subscription,
 }
 
 impl EventEmitter<DismissEvent> for ChooseServerModal {}
 impl ModalView for ChooseServerModal {}
 
 impl Focusable for ChooseServerModal {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.query_editor.focus_handle(cx)
     }
 }
 
@@ -5003,18 +5005,26 @@ impl ChooseServerModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-
         let active = if cx.has_global::<DeployShared>() {
             cx.global::<DeployShared>().active.clone()
         } else {
             load_active_deploy_server(&root)
         };
-        let selected_index = servers
-            .iter()
-            .position(|s| Some(&s.name) == active.as_ref())
-            .unwrap_or(0);
+        let selected_name = active.or_else(|| servers.first().map(|s| s.name.clone()));
+
+        let query_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Search servers…", window, cx);
+            editor
+        });
+
+        let _query_sub = cx.subscribe(&query_editor, |_this: &mut Self, _, event: &EditorEvent, cx| {
+            if matches!(event, EditorEvent::BufferEdited) {
+                cx.notify();
+            }
+        });
+
+        query_editor.read(cx).focus_handle(cx).focus(window, cx);
 
         Self {
             workspace,
@@ -5024,9 +5034,53 @@ impl ChooseServerModal {
             rel_path,
             paths,
             servers,
-            selected_index,
-            focus_handle,
+            selected_name,
+            query_editor,
+            _query_sub,
         }
+    }
+
+    fn filtered_servers<'a>(&'a self, query: &str) -> Vec<(usize, &'a RemoteServer)> {
+        self.servers
+            .iter()
+            .enumerate()
+            .filter(|(_, server)| picker_query_matches(query, &server.name))
+            .collect()
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.query_editor.read(cx).text(cx);
+        let filtered = self.filtered_servers(&query);
+        if filtered.is_empty() {
+            return;
+        }
+
+        let current_pos = self
+            .selected_name
+            .as_ref()
+            .and_then(|name| filtered.iter().position(|(_, s)| &s.name == name))
+            .unwrap_or(0);
+
+        let next_pos = (current_pos as isize + delta).rem_euclid(filtered.len() as isize) as usize;
+        self.selected_name = Some(filtered[next_pos].1.name.clone());
+        cx.notify();
+    }
+
+    fn confirm_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query_editor.read(cx).text(cx);
+        let filtered = self.filtered_servers(&query);
+        if filtered.is_empty() {
+            return;
+        }
+
+        let pos = self
+            .selected_name
+            .as_ref()
+            .and_then(|name| filtered.iter().position(|(_, s)| &s.name == name))
+            .unwrap_or(0);
+
+        let server_idx = filtered[pos].0;
+        self.confirm_selection(server_idx, window, cx);
     }
 
     fn confirm_selection(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5080,21 +5134,47 @@ impl Render for ChooseServerModal {
         } else {
             self.operation.title().to_string()
         };
-        let selected_idx = self.selected_index;
+
+        let query = self.query_editor.read(cx).text(cx);
+        let filtered = self.filtered_servers(&query);
+
+        let active_selected_name = self
+            .selected_name
+            .as_ref()
+            .filter(|name| filtered.iter().any(|(_, s)| &s.name == *name))
+            .cloned()
+            .or_else(|| filtered.first().map(|(_, s)| s.name.clone()));
 
         v_flex()
             .id("choose-server-modal")
-            .key_context("ChooseServerModal")
-            .track_focus(&self.focus_handle)
-            .w(rems(22.))
+            .key_context({
+                let mut key_context = gpui::KeyContext::new_with_defaults();
+                key_context.add("Picker");
+                key_context.add("ChooseServerModal");
+                key_context
+            })
+            .track_focus(&self.query_editor.focus_handle(cx))
+            .w(rems(24.))
             .elevation_3(cx)
             .rounded_lg()
             .border_1()
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().elevated_surface_background)
             .overflow_hidden()
+            .on_action(cx.listener(|_this, _: &menu::Cancel, _window, cx| {
+                cx.emit(DismissEvent);
+            }))
             .on_action(cx.listener(|_this, _: &editor_actions::Cancel, _window, cx| {
                 cx.emit(DismissEvent);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectNext, _window, cx| {
+                this.move_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::SelectPrevious, _window, cx| {
+                this.move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                this.confirm_selected(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
@@ -5102,26 +5182,14 @@ impl Render for ChooseServerModal {
                     cx.emit(DismissEvent);
                     cx.stop_propagation();
                 } else if key == "down" || key == "arrowdown" {
-                    if !this.servers.is_empty() {
-                        this.selected_index = (this.selected_index + 1) % this.servers.len();
-                        cx.notify();
-                    }
+                    this.move_selection(1, cx);
                     cx.stop_propagation();
                 } else if key == "up" || key == "arrowup" {
-                    if !this.servers.is_empty() {
-                        this.selected_index = (this.selected_index + this.servers.len() - 1) % this.servers.len();
-                        cx.notify();
-                    }
+                    this.move_selection(-1, cx);
                     cx.stop_propagation();
                 } else if key == "enter" {
-                    this.confirm_selection(this.selected_index, window, cx);
+                    this.confirm_selected(window, cx);
                     cx.stop_propagation();
-                } else if key.chars().count() == 1 {
-                    let ch = key.chars().next().unwrap().to_ascii_uppercase();
-                    if let Some(idx) = (0..this.servers.len()).find(|&i| i < DEPLOY_MNEMONICS.len() && DEPLOY_MNEMONICS[i] == ch) {
-                        this.confirm_selection(idx, window, cx);
-                        cx.stop_propagation();
-                    }
                 }
             }))
             // Header
@@ -5142,6 +5210,29 @@ impl Render for ChooseServerModal {
                             .color(Color::Default),
                     ),
             )
+            // Search bar
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .bg(cx.theme().colors().editor_background)
+                    .child(
+                        Icon::new(IconName::MagnifyingGlass)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(dialog_editor_element(&self.query_editor, cx)),
+                    ),
+            )
             // Server list
             .child(
                 v_flex()
@@ -5150,10 +5241,24 @@ impl Render for ChooseServerModal {
                     .max_h(rems(26.))
                     .overflow_y_scroll()
                     .py_1()
-                    .children(self.servers.iter().enumerate().map(|(idx, server)| {
-                        let is_selected = idx == selected_idx;
-                        let mnemonic_str = if idx < DEPLOY_MNEMONICS.len() {
-                            format!("{}. ", DEPLOY_MNEMONICS[idx])
+                    .when(filtered.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_center()
+                                .py_6()
+                                .child(
+                                    Label::new("No matching servers")
+                                        .size(LabelSize::Default)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                    })
+                    .children(filtered.into_iter().enumerate().map(|(filtered_pos, (orig_idx, server))| {
+                        let is_selected = active_selected_name.as_ref() == Some(&server.name);
+                        let mnemonic_str = if query.trim().is_empty() && orig_idx < DEPLOY_MNEMONICS.len() {
+                            format!("{}. ", DEPLOY_MNEMONICS[orig_idx])
                         } else {
                             String::new()
                         };
@@ -5183,7 +5288,7 @@ impl Render for ChooseServerModal {
                         };
 
                         h_flex()
-                            .id(format!("deploy-server-item-{}", idx))
+                            .id(format!("deploy-server-item-{}", orig_idx))
                             .w_full()
                             .items_center()
                             .px_3()
@@ -5198,23 +5303,28 @@ impl Render for ChooseServerModal {
                             })
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(move |this, _, _window, cx| {
-                                    this.selected_index = idx;
-                                    cx.notify();
+                                cx.listener({
+                                    let server_name = server.name.clone();
+                                    move |this, _, _window, cx| {
+                                        this.selected_name = Some(server_name.clone());
+                                        cx.notify();
+                                    }
                                 }),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_selection(idx, window, cx);
+                                this.confirm_selection(orig_idx, window, cx);
                             }))
                             .child(badge)
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .child(
-                                        Label::new(mnemonic_str)
-                                            .size(LabelSize::Default)
-                                            .color(if is_selected { Color::Default } else { Color::Muted }),
-                                    )
+                                    .when(!mnemonic_str.is_empty(), |el| {
+                                        el.child(
+                                            Label::new(mnemonic_str)
+                                                .size(LabelSize::Default)
+                                                .color(if is_selected { Color::Default } else { Color::Muted }),
+                                        )
+                                    })
                                     .child(
                                         Label::new(server_name)
                                             .size(LabelSize::Default)
@@ -30236,6 +30346,40 @@ Host web1
         assert!(picker_query_matches("src", "public/src"));
         assert!(!picker_query_matches("zzz", "public"));
         assert!(picker_query_matches("vendor", "vendor"));
+    }
+
+    #[test]
+    fn choose_server_filtering_matches_user_servers() {
+        let servers = vec![
+            "case",
+            "debowyzakatek",
+            "djak",
+            "djaktest",
+            "dt",
+            "e4e",
+            "gpd",
+            "gpdcamera",
+            "led-star",
+            "modulio",
+            "musicmachines",
+            "prmusic",
+        ];
+
+        let filter = |query: &str| -> Vec<&'static str> {
+            servers
+                .iter()
+                .copied()
+                .filter(|name| picker_query_matches(query, name))
+                .collect()
+        };
+
+        assert_eq!(filter("").len(), 12);
+        assert_eq!(filter("dt"), vec!["dt"]);
+        assert_eq!(filter("djak"), vec!["djak", "djaktest"]);
+        assert_eq!(filter("gpd"), vec!["gpd", "gpdcamera"]);
+        assert_eq!(filter("music"), vec!["musicmachines", "prmusic"]);
+        assert_eq!(filter("MODULIO"), vec!["modulio"]);
+        assert_eq!(filter("nonexistent").len(), 0);
     }
 
     #[test]
