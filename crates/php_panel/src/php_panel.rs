@@ -4914,12 +4914,22 @@ pub fn sync_deploy_shared_for_root(root: &Path, cx: &mut App) {
 }
 
 pub fn init_workspace_deployment(workspace: &Workspace, cx: &mut App) {
-    let project = workspace.project().read(cx);
-    let Some(worktree) = project.visible_worktrees(cx).next() else {
-        return;
-    };
-    let root = worktree.read(cx).abs_path().to_path_buf();
-    sync_deploy_shared_for_root(&root, cx);
+    let roots = workspace
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|w| w.read(cx).abs_path().to_path_buf())
+        .collect::<Vec<_>>();
+
+    for root in &roots {
+        if load_deploy_config_for_root(root).is_some() {
+            sync_deploy_shared_for_root(root, cx);
+            return;
+        }
+    }
+    if let Some(root) = roots.first() {
+        sync_deploy_shared_for_root(root, cx);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13515,7 +13525,7 @@ impl PhpPanel {
             init_workspace_ai_cli(workspace, cx);
 
             if let Some(window) = window {
-                let indicator = cx.new(|cx| DeployServerIndicator::new(cx));
+                let indicator = cx.new(|cx| DeployServerIndicator::new(workspace.weak_handle(), cx));
                 let ai_indicator = cx.new(|cx| AiCliIndicator::new(workspace.weak_handle(), cx));
                 workspace.status_bar().update(cx, |status_bar, cx| {
                     status_bar.add_right_item(indicator, window, cx);
@@ -13524,6 +13534,46 @@ impl PhpPanel {
             }
 
             let ws_weak = workspace.weak_handle();
+            let ws_weak_deploy = ws_weak.clone();
+            let project = workspace.project().clone();
+            cx.subscribe(&project, move |_workspace, _project, event: &project::Event, cx| {
+                if matches!(
+                    event,
+                    project::Event::WorktreeAdded(_)
+                        | project::Event::WorktreeOrderChanged
+                        | project::Event::WorktreeRemoved(_)
+                        | project::Event::WorktreeUpdatedEntries(..)
+                ) {
+                    if let Some(ws) = ws_weak_deploy.upgrade() {
+                        ws.update(cx, |workspace, cx| {
+                            init_workspace_deployment(workspace, cx);
+                        });
+                    }
+                }
+            }).detach();
+
+            let ws_weak_async = ws_weak.clone();
+            cx.spawn(async move |_workspace, cx| {
+                for _ in 0..20 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                    let synced = cx.update(|cx| {
+                        if let Some(ws) = ws_weak_async.upgrade() {
+                            let has_worktrees = ws.read(cx).project().read(cx).visible_worktrees(cx).next().is_some();
+                            if has_worktrees {
+                                ws.update(cx, |workspace, cx| {
+                                    init_workspace_deployment(workspace, cx);
+                                });
+                                return cx.has_global::<DeployShared>() && !cx.global::<DeployShared>().servers.is_empty();
+                            }
+                        }
+                        false
+                    });
+
+                    if synced {
+                        break;
+                    }
+                }
+            }).detach();
             let ws_weak_user_save = ws_weak.clone();
             cx.subscribe_self(move |_workspace, event: &workspace::Event, cx| {
                 if let workspace::Event::UserSavedItem { item, .. } = event {
@@ -14623,16 +14673,25 @@ impl PhpPanel {
             .map(|s| s.upload_on_save)
             .unwrap_or(false);
 
-        cx.set_global(DeployShared {
-            servers: names.clone(),
-            active: self.active_server.clone(),
-            auto_upload,
-            panel: Some(cx.weak_entity()),
-            root: self
-                .remote_servers
-                .first()
-                .map(|server| server.root.clone()),
-        });
+        let should_update_shared = !names.is_empty()
+            || !cx.has_global::<DeployShared>()
+            || cx.global::<DeployShared>().servers.is_empty();
+
+        if should_update_shared {
+            cx.set_global(DeployShared {
+                servers: names.clone(),
+                active: self.active_server.clone(),
+                auto_upload,
+                panel: Some(cx.weak_entity()),
+                root: self
+                    .remote_servers
+                    .first()
+                    .map(|server| server.root.clone())
+                    .or_else(|| first_root.clone()),
+            });
+        } else if cx.has_global::<DeployShared>() {
+            cx.global_mut::<DeployShared>().panel = Some(cx.weak_entity());
+        }
     }
 
     fn sync_server(&mut self, name: String, root: PathBuf, cx: &mut Context<Self>) {
@@ -26993,11 +27052,12 @@ fn empty_state(
 }
 
 pub struct DeployServerIndicator {
+    workspace: WeakEntity<Workspace>,
     pub transfer_state: DeployTransferState,
 }
 
 impl DeployServerIndicator {
-    fn new(cx: &mut gpui::Context<Self>) -> Self {
+    fn new(workspace: WeakEntity<Workspace>, cx: &mut gpui::Context<Self>) -> Self {
         let weak = cx.weak_entity();
         if cx.has_global::<DeployTransferGlobal>() {
             cx.global_mut::<DeployTransferGlobal>().indicator = Some(weak);
@@ -27014,6 +27074,7 @@ impl DeployServerIndicator {
         })
         .detach();
         Self {
+            workspace,
             transfer_state: DeployTransferState::Idle,
         }
     }
@@ -27053,6 +27114,15 @@ impl Render for DeployServerIndicator {
                     .into_any_element()
             }
             DeployTransferState::Idle => {
+                if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
+                    if let Some(ws) = self.workspace.upgrade() {
+                        let root = resolve_deploy_root(&ws.read(cx), cx);
+                        if let Some(root) = root {
+                            sync_deploy_shared_for_root(&root, cx);
+                        }
+                    }
+                }
+
                 if !cx.has_global::<DeployShared>() {
                     return div().into_any_element();
                 }
@@ -27216,8 +27286,16 @@ impl StatusItemView for DeployServerIndicator {
         &mut self,
         _active_pane_item: Option<&dyn workspace::ItemHandle>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
+            if let Some(ws) = self.workspace.upgrade() {
+                let root = resolve_deploy_root(&ws.read(cx), cx);
+                if let Some(root) = root {
+                    sync_deploy_shared_for_root(&root, cx);
+                }
+            }
+        }
     }
 
     fn hide_setting(&self, _cx: &App) -> Option<workspace::HideStatusItem> {
