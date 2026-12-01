@@ -1,9 +1,12 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use call_hierarchy;
 use editor::actions as editor_actions;
 use encoding_selector;
 use git;
 use git_ui::{git_panel as git_ui_panel, git_picker, manage_remotes_dialog, push_dialog, stash_picker};
-use gpui::{App, Menu, MenuItem, OsAction};
+use gpui::{App, Global, Menu, MenuItem, OsAction};
 use language_selector;
 use line_ending_selector;
 use php_panel;
@@ -13,6 +16,143 @@ use search;
 use snippets_ui;
 use terminal_view::terminal_panel;
 use zed_actions::{debug_panel, dev, git_panel, project_panel as zed_project_panel, Quit};
+
+/// Tracks the currently active workspace's root and Git status so `app_menus`
+/// can dynamically toggle the top-level `VCS` / `Git` menu and filter the
+/// active project out of `File -> Recent Projects` without ever leasing `Workspace`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveWorkspaceMenuState {
+    pub active_root: Option<PathBuf>,
+    pub has_git_repo: bool,
+}
+
+impl Global for ActiveWorkspaceMenuState {}
+
+pub fn update_active_workspace_menu_state(
+    active_root: Option<PathBuf>,
+    has_git_repo: bool,
+    cx: &mut App,
+) {
+    let next = ActiveWorkspaceMenuState {
+        active_root,
+        has_git_repo,
+    };
+    if cx.try_global::<ActiveWorkspaceMenuState>() == Some(&next) {
+        return;
+    }
+    cx.set_global(next);
+    schedule_menu_reload(cx);
+}
+
+pub fn schedule_menu_reload(cx: &mut App) {
+    cx.defer(|cx| {
+        let menus = app_menus(cx);
+        cx.set_menus(menus);
+    });
+}
+
+fn read_git_branch_for_dir(dir: &Path) -> Option<String> {
+    let dot_git = dir.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = if Path::new(gitdir).is_absolute() {
+            PathBuf::from(gitdir)
+        } else {
+            dir.join(gitdir)
+        };
+        resolved.join("HEAD")
+    } else {
+        return None;
+    };
+
+    let head = std::fs::read_to_string(head_path).ok()?;
+    let trimmed = head.trim();
+    if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
+        if !branch.is_empty() {
+            return Some(branch.to_string());
+        }
+    }
+    None
+}
+
+fn shorten_home_path(path: &Path) -> String {
+    if let Ok(home) = std::env::var("HOME") {
+        if let Ok(rel) = path.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+    }
+    path.display().to_string()
+}
+
+fn build_recent_projects_menu_items(cx: &App) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    let active_canonical = cx
+        .try_global::<ActiveWorkspaceMenuState>()
+        .and_then(|s| s.active_root.as_ref())
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+
+    let recent_paths = if cx.has_global::<db::AppDatabase>() {
+        workspace::WorkspaceDb::global(cx).recent_local_project_paths(25)
+    } else {
+        Vec::new()
+    };
+
+    let filtered: Vec<PathBuf> = recent_paths
+        .into_iter()
+        .filter(|path| {
+            if let Some(active) = &active_canonical {
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                &canonical != active
+            } else {
+                true
+            }
+        })
+        .take(20)
+        .collect();
+
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for path in &filtered {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            *name_counts.entry(name.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    for path in filtered {
+        let base_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| shorten_home_path(&path));
+        let display_name = if name_counts.get(&base_name).copied().unwrap_or(0) > 1 {
+            shorten_home_path(&path)
+        } else {
+            base_name
+        };
+        let label = if let Some(branch) = read_git_branch_for_dir(&path) {
+            format!("{display_name} [{branch}]")
+        } else {
+            display_name
+        };
+        items.push(MenuItem::action(
+            label,
+            phpstorm_menu::OpenRecentProjectPath {
+                path: path.to_string_lossy().into_owned(),
+            },
+        ));
+    }
+
+    if !items.is_empty() {
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action(
+        "Manage Projects…",
+        zed_actions::OpenRecent::default(),
+    ));
+    items
+}
 
 pub mod phpstorm_menu {
     use gpui::actions;
@@ -125,6 +265,10 @@ pub mod phpstorm_menu {
             GitHubShareProject,
             GitHubManageAccounts,
             VcsOperationsPopup,
+            EnableVersionControlIntegration,
+            CreateGitRepository,
+            ImportIntoSubversion,
+            ShareProjectSubversion,
             // Window
             MergeAllProjectWindows,
             // Help
@@ -145,6 +289,12 @@ pub mod phpstorm_menu {
             RegisterIdeLicense,
         ]
     );
+
+    #[derive(Clone, Debug, PartialEq, gpui::Action)]
+    #[action(namespace = phpstorm_menu, no_json, no_register)]
+    pub struct OpenRecentProjectPath {
+        pub path: String,
+    }
 }
 
 pub fn app_menus(cx: &mut App) -> Vec<Menu> {
@@ -230,9 +380,9 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Save", workspace::Save { save_intent: None }),
                 MenuItem::action("Save As…", workspace::SaveAs),
                 MenuItem::action("New Project from Existing Files…", phpstorm_menu::NewProjectFromExistingFiles),
-                MenuItem::submenu(Menu::new("Recent Projects").items([
-                    MenuItem::action("Manage Projects…", zed_actions::OpenRecent::default()),
-                ])),
+                MenuItem::submenu(
+                    Menu::new("Recent Projects").items(build_recent_projects_menu_items(cx)),
+                ),
                 MenuItem::action("Close Project", workspace::CloseWindow),
                 MenuItem::action("Close All Projects", workspace::CloseAllItemsAndPanes::default()),
                 MenuItem::action("Close Other Projects", workspace::CloseOtherProjects),
@@ -999,80 +1149,133 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         },
 
         // =========================================================================
-        // 10. Git (100% matched to PhpStorm)
+        // 10. Git / VCS (100% matched to PhpStorm: shows "VCS" when Git is not initialized)
         // =========================================================================
-        Menu {
-            name: "Git".into(),
-            disabled: false,
-            items: vec![
-                MenuItem::action("Commit…", git_panel::ToggleFocus),
-                MenuItem::action("Push…", push_dialog::OpenPushDialog),
-                MenuItem::action("Update Project…", git_ui_panel::OpenMenu),
-                MenuItem::action("Pull…", git::Pull),
-                MenuItem::action("Fetch", git::Fetch),
-                MenuItem::separator(),
-                MenuItem::action("Merge…", git::Merge),
-                MenuItem::action("Rebase…", git::PullRebase),
-                MenuItem::separator(),
-                MenuItem::action("Branches…", git_picker::ActivateBranchesTab),
-                MenuItem::action("New Branch…", zed_actions::git::Branch),
-                MenuItem::action("New Tag…", git::CreateTagAtHead),
-                MenuItem::action("Reset HEAD…", git::RestoreTrackedFiles),
-                MenuItem::separator(),
-                MenuItem::action("New Worktree…", zed_actions::CreateWorktree::default()),
-                MenuItem::action("Worktrees…", zed_actions::SwitchWorktree::default()),
-                MenuItem::separator(),
-                MenuItem::action("Show Git Log", git_panel::ToggleFocus),
-                MenuItem::submenu(Menu::new("Patch").items([
-                    MenuItem::action("Create Patch from Local Changes…", phpstorm_menu::CreatePatchFromLocalChanges),
+        if cx
+            .try_global::<ActiveWorkspaceMenuState>()
+            .map(|s| s.has_git_repo)
+            .unwrap_or(false)
+        {
+            Menu {
+                name: "Git".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action("Commit…", git_panel::ToggleFocus),
+                    MenuItem::action("Push…", push_dialog::OpenPushDialog),
+                    MenuItem::action("Update Project…", git_ui_panel::OpenMenu),
+                    MenuItem::action("Pull…", git::Pull),
+                    MenuItem::action("Fetch", git::Fetch),
+                    MenuItem::separator(),
+                    MenuItem::action("Merge…", git::Merge),
+                    MenuItem::action("Rebase…", git::PullRebase),
+                    MenuItem::separator(),
+                    MenuItem::action("Branches…", git_picker::ActivateBranchesTab),
+                    MenuItem::action("New Branch…", zed_actions::git::Branch),
+                    MenuItem::action("New Tag…", git::CreateTagAtHead),
+                    MenuItem::action("Reset HEAD…", git::RestoreTrackedFiles),
+                    MenuItem::separator(),
+                    MenuItem::action("New Worktree…", zed_actions::CreateWorktree::default()),
+                    MenuItem::action("Worktrees…", zed_actions::SwitchWorktree::default()),
+                    MenuItem::separator(),
+                    MenuItem::action("Show Git Log", git_panel::ToggleFocus),
+                    MenuItem::submenu(Menu::new("Patch").items([
+                        MenuItem::action("Create Patch from Local Changes…", phpstorm_menu::CreatePatchFromLocalChanges),
+                        MenuItem::action("Apply Patch…", phpstorm_menu::ApplyPatch),
+                        MenuItem::action("Apply Patch from Clipboard…", phpstorm_menu::ApplyPatchFromClipboard),
+                    ])),
+                    MenuItem::submenu(Menu::new("Uncommitted Changes").items([
+                        MenuItem::action("Shelve Changes…", git::StashAll),
+                        MenuItem::action("Show Shelf", phpstorm_menu::ShowShelf),
+                        MenuItem::action("Show Git Stash", git_ui_panel::ActivateStashTab),
+                        MenuItem::action("Stash Changes…", git::StashAll),
+                        MenuItem::action("Unstash Changes…", stash_picker::Unstash),
+                        MenuItem::action("Rollback…", git::RestoreTrackedFiles),
+                        MenuItem::action("Show Local Changes as UML", phpstorm_menu::ShowLocalChangesAsUml),
+                    ])),
+                    MenuItem::submenu(Menu::new("Selected File").items([
+                        MenuItem::action("Commit File…", git_panel::ToggleFocus),
+                        MenuItem::action("Add", git::StageFile),
+                        MenuItem::separator(),
+                        MenuItem::action("Annotate with Git Blame", git::Blame),
+                        MenuItem::action("Show Diff", git_ui::project_diff::CompareWithBranch),
+                        MenuItem::action("Compare with Revision…", phpstorm_menu::CompareWithRevision),
+                        MenuItem::action("Compare with Branch or Tag…", phpstorm_menu::CompareWithBranchOrTag),
+                        MenuItem::action("Show History", git::FileHistory),
+                    ])),
+                    MenuItem::separator(),
+                    MenuItem::submenu(Menu::new("GitLab").items([
+                        MenuItem::action("Create Merge Request…", phpstorm_menu::GitLabCreateMergeRequest),
+                        MenuItem::action("View Merge Requests", phpstorm_menu::GitLabViewMergeRequests),
+                        MenuItem::action("Create Snippet…", phpstorm_menu::GitLabCreateSnippet),
+                        MenuItem::separator(),
+                        MenuItem::action("Share Project on GitLab", phpstorm_menu::GitLabShareProject),
+                        MenuItem::action("Clone Repository…", git::Clone),
+                        MenuItem::separator(),
+                        MenuItem::action("Manage Accounts…", phpstorm_menu::GitLabManageAccounts),
+                    ])),
+                    MenuItem::submenu(Menu::new("GitHub").items([
+                        MenuItem::action("Create Pull Request…", phpstorm_menu::GitHubCreatePullRequest),
+                        MenuItem::action("View Pull Requests", phpstorm_menu::GitHubViewPullRequests),
+                        MenuItem::action("Create Gist…", phpstorm_menu::GitHubCreateGist),
+                        MenuItem::separator(),
+                        MenuItem::action("Share Project on GitHub", phpstorm_menu::GitHubShareProject),
+                        MenuItem::action("Clone Repository…", git::Clone),
+                        MenuItem::separator(),
+                        MenuItem::action("Manage Accounts…", phpstorm_menu::GitHubManageAccounts),
+                    ])),
+                    MenuItem::action("Manage Remotes…", manage_remotes_dialog::ManageRemotes),
+                    MenuItem::action("Clone…", git::Clone),
+                    MenuItem::separator(),
+                    MenuItem::action("VCS Operations Popup…", phpstorm_menu::VcsOperationsPopup),
+                ],
+            }
+        } else {
+            Menu {
+                name: "VCS".into(),
+                disabled: false,
+                items: vec![
+                    MenuItem::action(
+                        "Enable Version Control Integration…",
+                        phpstorm_menu::EnableVersionControlIntegration,
+                    ),
+                    MenuItem::action(
+                        "VCS Operations Popup…",
+                        phpstorm_menu::VcsOperationsPopup,
+                    ),
+                    MenuItem::separator(),
                     MenuItem::action("Apply Patch…", phpstorm_menu::ApplyPatch),
-                    MenuItem::action("Apply Patch from Clipboard…", phpstorm_menu::ApplyPatchFromClipboard),
-                ])),
-                MenuItem::submenu(Menu::new("Uncommitted Changes").items([
-                    MenuItem::action("Shelve Changes…", git::StashAll),
-                    MenuItem::action("Show Shelf", phpstorm_menu::ShowShelf),
-                    MenuItem::action("Show Git Stash", git_ui_panel::ActivateStashTab),
-                    MenuItem::action("Stash Changes…", git::StashAll),
-                    MenuItem::action("Unstash Changes…", stash_picker::Unstash),
-                    MenuItem::action("Rollback…", git::RestoreTrackedFiles),
-                    MenuItem::action("Show Local Changes as UML", phpstorm_menu::ShowLocalChangesAsUml),
-                ])),
-                MenuItem::submenu(Menu::new("Selected File").items([
-                    MenuItem::action("Commit File…", git_panel::ToggleFocus),
-                    MenuItem::action("Add", git::StageFile),
+                    MenuItem::action(
+                        "Apply Patch from Clipboard…",
+                        phpstorm_menu::ApplyPatchFromClipboard,
+                    ),
                     MenuItem::separator(),
-                    MenuItem::action("Annotate with Git Blame", git::Blame),
-                    MenuItem::action("Show Diff", git_ui::project_diff::CompareWithBranch),
-                    MenuItem::action("Compare with Revision…", phpstorm_menu::CompareWithRevision),
-                    MenuItem::action("Compare with Branch or Tag…", phpstorm_menu::CompareWithBranchOrTag),
-                    MenuItem::action("Show History", git::FileHistory),
-                ])),
-                MenuItem::separator(),
-                MenuItem::submenu(Menu::new("GitLab").items([
-                    MenuItem::action("Create Merge Request…", phpstorm_menu::GitLabCreateMergeRequest),
-                    MenuItem::action("View Merge Requests", phpstorm_menu::GitLabViewMergeRequests),
-                    MenuItem::action("Create Snippet…", phpstorm_menu::GitLabCreateSnippet),
+                    MenuItem::action("Get from Version Control…", git::Clone),
+                    MenuItem::submenu(Menu::new("Browse VCS Repository").items([
+                        MenuItem::action("Clone Git Repository…", git::Clone),
+                    ])),
                     MenuItem::separator(),
-                    MenuItem::action("Share Project on GitLab", phpstorm_menu::GitLabShareProject),
-                    MenuItem::action("Clone Repository…", git::Clone),
-                    MenuItem::separator(),
-                    MenuItem::action("Manage Accounts…", phpstorm_menu::GitLabManageAccounts),
-                ])),
-                MenuItem::submenu(Menu::new("GitHub").items([
-                    MenuItem::action("Create Pull Request…", phpstorm_menu::GitHubCreatePullRequest),
-                    MenuItem::action("View Pull Requests", phpstorm_menu::GitHubViewPullRequests),
-                    MenuItem::action("Create Gist…", phpstorm_menu::GitHubCreateGist),
-                    MenuItem::separator(),
-                    MenuItem::action("Share Project on GitHub", phpstorm_menu::GitHubShareProject),
-                    MenuItem::action("Clone Repository…", git::Clone),
-                    MenuItem::separator(),
-                    MenuItem::action("Manage Accounts…", phpstorm_menu::GitHubManageAccounts),
-                ])),
-                MenuItem::action("Manage Remotes…", manage_remotes_dialog::ManageRemotes),
-                MenuItem::action("Clone…", git::Clone),
-                MenuItem::separator(),
-                MenuItem::action("VCS Operations Popup…", phpstorm_menu::VcsOperationsPopup),
-            ],
+                    MenuItem::action(
+                        "Import into Subversion…",
+                        phpstorm_menu::ImportIntoSubversion,
+                    ),
+                    MenuItem::action(
+                        "Share Project (Subversion)…",
+                        phpstorm_menu::ShareProjectSubversion,
+                    ),
+                    MenuItem::action(
+                        "Create Git Repository…",
+                        phpstorm_menu::CreateGitRepository,
+                    ),
+                    MenuItem::action(
+                        "Share Project on GitLab",
+                        phpstorm_menu::GitLabShareProject,
+                    ),
+                    MenuItem::action(
+                        "Share Project on GitHub",
+                        phpstorm_menu::GitHubShareProject,
+                    ),
+                ],
+            }
         },
 
         // =========================================================================

@@ -1086,14 +1086,22 @@ pub fn prompt_for_open_path_and_open(
                         DefaultOpenBehavior::NewWindow => true,
                         DefaultOpenBehavior::ExistingWindow => false,
                         DefaultOpenBehavior::Ask => {
+                            let project_name = paths
+                                .iter()
+                                .find(|p| p.is_dir())
+                                .or_else(|| paths.first())
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("project");
+                            let detail = format!(
+                                "Where would you like to open the project '{project_name}'?\nProjects can either be opened in a new window or replace the project in the existing window."
+                            );
                             let prompt = cx
                                 .update(|window, cx| {
                                     window.prompt(
                                         gpui::PromptLevel::Info,
                                         "Open Project",
-                                        Some(
-                                            "You can open the project in the current window or in a new window.",
-                                        ),
+                                        Some(&detail),
                                         &["This Window", "New Window", "Cancel"],
                                         cx,
                                     )

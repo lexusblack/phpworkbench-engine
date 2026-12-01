@@ -2777,16 +2777,35 @@ impl GitPanel {
             return;
         }
 
-        let names = project_paths
+        let file_names: Vec<String> = project_paths
             .iter()
             .filter_map(|path| path.path.file_name().map(str::to_owned))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let prompt = format!("Delete {names}?");
+            .collect();
+        let count = project_paths.len();
+        let (prompt, detail) = if count == 1 {
+            let name = file_names.first().map(String::as_str).unwrap_or("file");
+            (
+                format!("Delete {name}?"),
+                "The file will be moved to the trash.".to_string(),
+            )
+        } else {
+            const MAX_PREVIEW: usize = 5;
+            let preview = if file_names.len() <= MAX_PREVIEW {
+                file_names.join(", ")
+            } else {
+                let shown = file_names[..MAX_PREVIEW].join(", ");
+                let remaining = file_names.len() - MAX_PREVIEW;
+                format!("{shown}, and {remaining} more files")
+            };
+            (
+                format!("Delete {count} files?"),
+                format!("{preview}\n\nThe files will be moved to the trash."),
+            )
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             &prompt,
-            Some("The file will be moved to the trash."),
+            Some(&detail),
             &["Delete", "Cancel"],
             cx,
         );

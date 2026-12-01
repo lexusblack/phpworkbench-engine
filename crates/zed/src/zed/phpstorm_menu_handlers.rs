@@ -4,11 +4,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use editor::Editor;
 use gpui::{App, AppContext, Context, Focusable, PathPromptOptions, TaskExt, Window};
+use settings::{DefaultOpenBehavior, Settings};
 use task::{RevealTarget, SpawnInTerminal, TaskId};
+use util::ResultExt;
 use workspace::notifications::NotificationId;
-use workspace::{Toast, Workspace};
+use workspace::{MultiWorkspace, OpenMode, Toast, Workspace, WorkspaceSettings};
 
-use crate::zed::app_menus::phpstorm_menu;
+use crate::zed::app_menus::{
+    phpstorm_menu, update_active_workspace_menu_state, ActiveWorkspaceMenuState,
+};
 
 struct PhpWorkbenchNotification;
 
@@ -168,6 +172,64 @@ fn parse_gitlab_repo(work_dir: &Path) -> Option<(String, String, String)> {
         return Some((host.to_string(), owner.to_string(), repo.to_string()));
     }
     None
+}
+
+fn run_git_init(
+    _workspace: &mut Workspace,
+    target_dir: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let dir_for_cmd = target_dir.clone();
+    let task = cx.background_spawn(async move {
+        let output = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&dir_for_cmd)
+            .output();
+        match output {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(if err.is_empty() {
+                    "git init failed".to_string()
+                } else {
+                    err
+                })
+            }
+            Err(err) => Err(err.to_string()),
+        }
+    });
+
+    cx.spawn_in(window, async move |this, cx| {
+        let result = task.await;
+        this.update_in(cx, |workspace, window, cx| match result {
+            Ok(()) => {
+                let active_root = workspace
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .map(|w| w.read(cx).abs_path().to_path_buf())
+                    .or_else(|| {
+                        cx.try_global::<ActiveWorkspaceMenuState>()
+                            .and_then(|s| s.active_root.clone())
+                    })
+                    .or_else(|| Some(target_dir.clone()));
+                update_active_workspace_menu_state(active_root, true, cx);
+                workspace.reveal_panel::<git_ui::git_panel::GitPanel>(window, cx);
+                show_toast(
+                    workspace,
+                    format!("Created Git repository in {}", target_dir.display()),
+                    cx,
+                );
+            }
+            Err(err) => {
+                show_toast(workspace, format!("Failed to initialize Git: {err}"), cx);
+            }
+        })
+        .ok();
+    })
+    .detach();
 }
 
 pub fn register_actions(workspace: &mut Workspace, _cx: &mut Context<Workspace>) {
@@ -466,9 +528,138 @@ pub fn register_actions(workspace: &mut Workspace, _cx: &mut Context<Workspace>)
 
     // "VCS Operations Popup…"
     workspace.register_action(|workspace, _: &phpstorm_menu::VcsOperationsPopup, window, cx| {
-        workspace.reveal_panel::<git_ui::git_panel::GitPanel>(window, cx);
-        window.dispatch_action(Box::new(git_ui::git_picker::ActivateBranchesTab), cx);
+        let has_git = !workspace.project().read(cx).repositories(cx).is_empty()
+            || workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .any(|w| w.read(cx).abs_path().join(".git").exists());
+        if has_git {
+            workspace.reveal_panel::<git_ui::git_panel::GitPanel>(window, cx);
+            window.dispatch_action(Box::new(git_ui::git_picker::ActivateBranchesTab), cx);
+        } else {
+            let root = get_project_root(workspace, cx);
+            let prompt = window.prompt(
+                gpui::PromptLevel::Info,
+                "VCS Operations",
+                Some("No version control repository is initialized in this project."),
+                &[
+                    "Enable Version Control Integration (Git)",
+                    "Create Git Repository…",
+                    "Get from Version Control…",
+                    "Cancel",
+                ],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                match prompt.await.ok() {
+                    Some(0) => {
+                        this.update_in(cx, |workspace, window, cx| {
+                            run_git_init(workspace, root, window, cx);
+                        })
+                        .ok();
+                    }
+                    Some(1) => {
+                        this.update_in(cx, |_workspace, window, cx| {
+                            window.dispatch_action(
+                                Box::new(phpstorm_menu::CreateGitRepository),
+                                cx,
+                            );
+                        })
+                        .ok();
+                    }
+                    Some(2) => {
+                        this.update_in(cx, |_workspace, window, cx| {
+                            window.dispatch_action(Box::new(git::Clone), cx);
+                        })
+                        .ok();
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+        }
     });
+
+    // "Enable Version Control Integration…"
+    workspace.register_action(
+        |workspace, _: &phpstorm_menu::EnableVersionControlIntegration, window, cx| {
+            let root = get_project_root(workspace, cx);
+            let name = root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project")
+                .to_string();
+            let detail = format!(
+                "Select a version control system to associate with the project root '{name}':"
+            );
+            let prompt = window.prompt(
+                gpui::PromptLevel::Info,
+                "Enable Version Control Integration",
+                Some(&detail),
+                &["Git", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if prompt.await.ok() == Some(0) {
+                    this.update_in(cx, |workspace, window, cx| {
+                        run_git_init(workspace, root, window, cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        },
+    );
+
+    // "Create Git Repository…"
+    workspace.register_action(
+        |workspace, _: &phpstorm_menu::CreateGitRepository, window, cx| {
+            let root = get_project_root(workspace, cx);
+            let paths = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Select Directory for Git Repository".into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let selected = paths
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .flatten()
+                    .and_then(|mut list| list.pop())
+                    .unwrap_or(root);
+                if selected.is_dir() {
+                    this.update_in(cx, |workspace, window, cx| {
+                        run_git_init(workspace, selected, window, cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        },
+    );
+
+    // "Import into Subversion…" / "Share Project (Subversion)…"
+    workspace.register_action(
+        |workspace, _: &phpstorm_menu::ImportIntoSubversion, _window, cx| {
+            show_toast(
+                workspace,
+                "Subversion (SVN) integration is not configured — use Git or Enable Version Control Integration",
+                cx,
+            );
+        },
+    );
+    workspace.register_action(
+        |workspace, _: &phpstorm_menu::ShareProjectSubversion, _window, cx| {
+            show_toast(
+                workspace,
+                "Subversion (SVN) integration is not configured — use Share Project on GitHub/GitLab",
+                cx,
+            );
+        },
+    );
 
     // =========================================================================
     // 2. Tools (56 items)
@@ -1031,6 +1222,90 @@ pub fn register_actions(workspace: &mut Workspace, _cx: &mut Context<Workspace>)
     });
 
     // Remaining File items
+    workspace.register_action(|workspace, action: &phpstorm_menu::OpenRecentProjectPath, window, cx| {
+        let target_path = PathBuf::from(&action.path);
+        if !target_path.exists() {
+            show_toast(
+                workspace,
+                format!("Project directory does not exist: {}", target_path.display()),
+                cx,
+            );
+            return;
+        }
+
+        let has_existing_project = workspace
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .is_some();
+        let behavior = WorkspaceSettings::get_global(cx).default_open_behavior;
+        let multi_workspace_handle = window.window_handle().downcast::<MultiWorkspace>();
+        let project_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("project")
+            .to_string();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let open_in_new_window = if has_existing_project {
+                match behavior {
+                    DefaultOpenBehavior::NewWindow => true,
+                    DefaultOpenBehavior::ExistingWindow => false,
+                    DefaultOpenBehavior::Ask => {
+                        let detail = format!(
+                            "Where would you like to open the project '{project_name}'?\nProjects can either be opened in a new window or replace the project in the existing window."
+                        );
+                        let prompt = cx
+                            .update(|window, cx| {
+                                window.prompt(
+                                    gpui::PromptLevel::Info,
+                                    "Open Project",
+                                    Some(&detail),
+                                    &["This Window", "New Window", "Cancel"],
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                        let Some(prompt) = prompt else {
+                            return;
+                        };
+                        match prompt.await.log_err() {
+                            Some(0) => false, // "This Window"
+                            Some(1) => true,  // "New Window"
+                            _ => return,      // "Cancel"
+                        }
+                    }
+                }
+            } else {
+                false
+            };
+
+            let paths = vec![target_path];
+            if !open_in_new_window {
+                if let Some(handle) = multi_workspace_handle {
+                    if let Some(task) = handle
+                        .update(cx, |multi_workspace, window, cx| {
+                            multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
+                        })
+                        .log_err()
+                    {
+                        task.await.log_err();
+                    }
+                    return;
+                }
+            }
+            if let Some(task) = this
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_workspace_for_paths(OpenMode::NewWindow, paths, window, cx)
+                })
+                .log_err()
+            {
+                task.await.log_err();
+            }
+        })
+        .detach();
+    });
     workspace.register_action(|_workspace, _: &phpstorm_menu::OpenInNewWindow, window, cx| {
         window.dispatch_action(Box::new(workspace::Open { create_new_window: Some(true) }), cx);
     });

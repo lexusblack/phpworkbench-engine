@@ -334,7 +334,35 @@ pub fn init(cx: &mut App) {
     })
     .on_action(|_: &CheckForUpdates, cx| {
         update_checker::check_for_updates_interactive(cx);
+    })
+    .on_action(|action: &phpstorm_menu::OpenRecentProjectPath, cx| {
+        let path = PathBuf::from(&action.path);
+        if path.exists() {
+            with_active_or_new_workspace(cx, move |workspace, window, cx| {
+                workspace
+                    .open_workspace_for_paths(
+                        workspace::OpenMode::Activate,
+                        vec![path],
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+            });
+        }
     });
+}
+
+fn sync_workspace_menu_state(workspace: &Workspace, cx: &mut App) {
+    let project = workspace.project().read(cx);
+    let active_root = project
+        .visible_worktrees(cx)
+        .next()
+        .map(|w| w.read(cx).abs_path().to_path_buf());
+    let has_git_repo = !project.repositories(cx).is_empty()
+        || project
+            .visible_worktrees(cx)
+            .any(|w| w.read(cx).abs_path().join(".git").exists());
+    update_active_workspace_menu_state(active_root, has_git_repo, cx);
 }
 
 fn bind_on_window_closed(cx: &mut App) -> Option<gpui::Subscription> {
@@ -530,6 +558,44 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                 _ => {}
             }
         })
+        .detach();
+
+        sync_workspace_menu_state(workspace, cx);
+        cx.observe_window_activation(window, |workspace, window, cx| {
+            if window.is_window_active() {
+                sync_workspace_menu_state(workspace, cx);
+                schedule_menu_reload(cx);
+            }
+        })
+        .detach();
+
+        let project_for_menus = workspace.project().clone();
+        let git_store_for_menus = project_for_menus.read(cx).git_store().clone();
+        cx.subscribe(&project_for_menus, |workspace, _project, event: &project::Event, cx| {
+            if matches!(
+                event,
+                project::Event::WorktreeAdded(_)
+                    | project::Event::WorktreeRemoved(_)
+                    | project::Event::WorktreeOrderChanged
+            ) {
+                sync_workspace_menu_state(workspace, cx);
+                schedule_menu_reload(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(
+            &git_store_for_menus,
+            |workspace, _git_store, event: &project::git_store::GitStoreEvent, cx| {
+                if matches!(
+                    event,
+                    project::git_store::GitStoreEvent::RepositoryAdded
+                        | project::git_store::GitStoreEvent::RepositoryRemoved(_)
+                        | project::git_store::GitStoreEvent::ActiveRepositoryChanged(_)
+                ) {
+                    sync_workspace_menu_state(workspace, cx);
+                }
+            },
+        )
         .detach();
 
         #[cfg(not(any(test, target_os = "macos")))]

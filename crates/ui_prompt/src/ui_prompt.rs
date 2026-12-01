@@ -112,6 +112,9 @@ impl Render for ZedPromptRenderer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = ThemeSettings::get_global(cx);
 
+        let max_dialog_height = (window.viewport_size().height * 0.8).max(px(200.));
+        let max_body_height = (max_dialog_height - px(140.)).max(px(80.));
+
         let dialog = v_flex()
             .key_context("Prompt")
             .cursor_default()
@@ -123,23 +126,34 @@ impl Render for ZedPromptRenderer {
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_last))
             .w_80()
+            .max_h(max_dialog_height)
             .p_4()
             .gap_4()
             .elevation_3(cx)
             .overflow_hidden()
             .font_family(settings.ui_font.family.clone())
-            .child(div().w_full().child(MarkdownElement::new(
-                self.message.clone(),
-                markdown_style(true, window, cx),
-            )))
-            .children(self.detail.clone().map(|detail| {
-                div().w_full().text_xs().child(MarkdownElement::new(
-                    detail,
-                    markdown_style(false, window, cx),
-                ))
-            }))
             .child(
                 v_flex()
+                    .id("prompt-body")
+                    .w_full()
+                    .min_h_0()
+                    .max_h(max_body_height)
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .child(div().w_full().child(MarkdownElement::new(
+                        self.message.clone(),
+                        markdown_style(true, window, cx),
+                    )))
+                    .children(self.detail.clone().map(|detail| {
+                        div().w_full().text_xs().child(MarkdownElement::new(
+                            detail,
+                            markdown_style(false, window, cx),
+                        ))
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_none()
                     .gap_1()
                     .children(self.actions.iter().enumerate().map(|(ix, action)| {
                         Button::new(ix, action.clone())

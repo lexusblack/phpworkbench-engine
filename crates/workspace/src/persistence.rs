@@ -2112,6 +2112,36 @@ impl WorkspaceDb {
         ))
     }
 
+    /// Returns up to `limit` distinct recently opened local project directory paths
+    /// ordered from most recent to oldest. Used to populate the native `File -> Recent Projects` menu.
+    pub fn recent_local_project_paths(&self, limit: usize) -> Vec<PathBuf> {
+        let Ok(rows) = self.recent_workspaces() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::default();
+        let mut result = Vec::new();
+        for (_id, paths, _identity_paths, remote_connection_id, _session_id, _timestamp) in rows {
+            if remote_connection_id.is_some() {
+                continue;
+            }
+            let Some(project_dir) = paths.ordered_paths().find(|path| {
+                let s = path.to_string_lossy();
+                !s.contains("phpworkbench-remote-pristine") && path.is_dir()
+            }) else {
+                continue;
+            };
+            let canonical = std::fs::canonicalize(project_dir)
+                .unwrap_or_else(|_| project_dir.to_path_buf());
+            if seen.insert(canonical) {
+                result.push(project_dir.to_path_buf());
+                if result.len() >= limit {
+                    break;
+                }
+            }
+        }
+        result
+    }
+
     pub async fn delete_recent_workspace_group(
         &self,
         target: &RecentWorkspace,
