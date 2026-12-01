@@ -1177,7 +1177,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     MenuItem::action("New Worktree…", zed_actions::CreateWorktree::default()),
                     MenuItem::action("Worktrees…", zed_actions::SwitchWorktree::default()),
                     MenuItem::separator(),
-                    MenuItem::action("Show Git Log", git_panel::ToggleFocus),
+                    MenuItem::action(
+                        "Show Git Log",
+                        git_ui::git_log_panel::ToggleGitLogPanel,
+                    ),
                     MenuItem::submenu(Menu::new("Patch").items([
                         MenuItem::action("Create Patch from Local Changes…", phpstorm_menu::CreatePatchFromLocalChanges),
                         MenuItem::action("Apply Patch…", phpstorm_menu::ApplyPatch),

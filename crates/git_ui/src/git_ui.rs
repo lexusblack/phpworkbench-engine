@@ -45,6 +45,7 @@ pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
 pub mod git_graph;
+pub mod git_log_panel;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
@@ -69,6 +70,7 @@ pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
 pub use conflict_view::MergeConflictIndicator;
+pub use git_log_panel::GitLogPanel;
 
 pub fn init(cx: &mut App) {
     editor::set_blame_renderer(blame_ui::GitBlameRenderer, cx);
@@ -114,6 +116,7 @@ pub fn init(cx: &mut App) {
         branch_diff::BranchDiff::register(workspace, cx);
         CommitModal::register(workspace);
         git_panel::register(workspace);
+        git_log_panel::GitLogPanel::register(workspace);
         workspace.register_action(
             |workspace, _: &push_dialog::OpenPushDialog, window, cx| {
                 let repository = workspace.project().read(cx).active_repository(cx);

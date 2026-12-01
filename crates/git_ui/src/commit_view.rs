@@ -255,18 +255,33 @@ impl CommitView {
                             )
                         });
 
+                        let is_single_file = commit_view.read(cx).file_filter.is_some();
                         let pane = workspace.active_pane();
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                                commit_view.is_some_and(|view| {
+                                    let view = view.read(cx);
+                                    if is_single_file {
+                                        view.file_filter.is_some()
+                                    } else {
+                                        view.file_filter.is_none() && view.commit.sha == commit_sha
+                                    }
+                                })
                             });
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
                                     .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
+                                    .find(|view| {
+                                        let view = view.read(cx);
+                                        if is_single_file {
+                                            view.file_filter.is_some()
+                                        } else {
+                                            view.file_filter.is_none()
+                                                && view.commit.sha == commit_sha
+                                        }
+                                    })
                                     .unwrap();
 
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
@@ -1186,10 +1201,19 @@ impl Item for CommitView {
     type Event = EditorEvent;
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::GitCommit).color(Color::Muted))
+        let icon = if self.file_filter.is_some() {
+            IconName::Diff
+        } else {
+            IconName::GitCommit
+        };
+        Some(Icon::new(icon).color(Color::Muted))
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        if let Some(ref path) = self.file_filter {
+            let name = path.file_name().unwrap_or_else(|| path.as_unix_str());
+            return format!("Repository Diff: {name}").into();
+        }
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
@@ -1390,7 +1414,58 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
+            .child(if let Some(ref path) = self.file_filter {
+                let short_sha = self.commit.sha.get(0..8).unwrap_or(&*self.commit.sha);
+                let subject = self
+                    .commit
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let rel_path = path.as_unix_str().to_string();
+                h_flex()
+                    .w_full()
+                    .h(px(28.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(cx.theme().colors().toolbar_background)
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                Icon::new(IconName::GitCommit)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Accent),
+                            )
+                            .child(
+                                Label::new(short_sha.to_string())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Accent),
+                            )
+                            .child(
+                                Label::new(rel_path)
+                                    .size(LabelSize::Small)
+                                    .weight(gpui::FontWeight::MEDIUM)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        Label::new(subject)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .into_any_element()
+            } else {
+                self.render_header(window, cx).into_any_element()
+            })
             .when(
                 !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
