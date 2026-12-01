@@ -4924,7 +4924,15 @@ pub fn sync_deploy_shared_for_root(root: &Path, cx: &mut App) {
     }).unwrap_or(false);
 
     let panel = if cx.has_global::<DeployShared>() {
-        cx.global::<DeployShared>().panel.clone()
+        let existing = cx.global::<DeployShared>();
+        if existing.servers == names
+            && existing.active == active
+            && existing.auto_upload == auto_upload
+            && existing.root.as_deref() == Some(root)
+        {
+            return;
+        }
+        existing.panel.clone()
     } else {
         None
     };
@@ -4940,15 +4948,8 @@ pub fn sync_deploy_shared_for_root(root: &Path, cx: &mut App) {
     request_reload_menus(cx);
 }
 
-pub fn init_workspace_deployment(workspace: &Workspace, cx: &mut App) {
-    let roots = workspace
-        .project()
-        .read(cx)
-        .visible_worktrees(cx)
-        .map(|w| w.read(cx).abs_path().to_path_buf())
-        .collect::<Vec<_>>();
-
-    for root in &roots {
+pub fn init_workspace_deployment_roots(roots: &[PathBuf], cx: &mut App) {
+    for root in roots {
         if load_deploy_config_for_root(root).is_some() {
             sync_deploy_shared_for_root(root, cx);
             return;
@@ -4957,6 +4958,17 @@ pub fn init_workspace_deployment(workspace: &Workspace, cx: &mut App) {
     if let Some(root) = roots.first() {
         sync_deploy_shared_for_root(root, cx);
     }
+}
+
+pub fn init_workspace_deployment(workspace: &Workspace, cx: &mut App) {
+    let roots = workspace
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|w| w.read(cx).abs_path().to_path_buf())
+        .collect::<Vec<_>>();
+
+    init_workspace_deployment_roots(&roots, cx);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13561,35 +13573,37 @@ impl PhpPanel {
             }
 
             let ws_weak = workspace.weak_handle();
-            let ws_weak_deploy = ws_weak.clone();
             let project = workspace.project().clone();
-            cx.subscribe(&project, move |_workspace, _project, event: &project::Event, cx| {
-                if matches!(
-                    event,
+            cx.subscribe(&project, |workspace, _project, event: &project::Event, cx| {
+                match event {
                     project::Event::WorktreeAdded(_)
-                        | project::Event::WorktreeOrderChanged
-                        | project::Event::WorktreeRemoved(_)
-                        | project::Event::WorktreeUpdatedEntries(..)
-                ) {
-                    if let Some(ws) = ws_weak_deploy.upgrade() {
-                        ws.update(cx, |workspace, cx| {
-                            init_workspace_deployment(workspace, cx);
-                        });
+                    | project::Event::WorktreeOrderChanged
+                    | project::Event::WorktreeRemoved(_) => {
+                        init_workspace_deployment(workspace, cx);
                     }
+                    project::Event::WorktreeUpdatedEntries(..) => {
+                        if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
+                            init_workspace_deployment(workspace, cx);
+                        }
+                    }
+                    _ => {}
                 }
             }).detach();
 
-            let ws_weak_async = ws_weak.clone();
-            cx.spawn(async move |_workspace, cx| {
+            cx.spawn(async move |ws_weak, cx| {
                 for _ in 0..20 {
                     cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
                     let synced = cx.update(|cx| {
-                        if let Some(ws) = ws_weak_async.upgrade() {
-                            let has_worktrees = ws.read(cx).project().read(cx).visible_worktrees(cx).next().is_some();
-                            if has_worktrees {
-                                ws.update(cx, |workspace, cx| {
-                                    init_workspace_deployment(workspace, cx);
-                                });
+                        if let Some(ws) = ws_weak.upgrade() {
+                            let roots: Vec<PathBuf> = ws
+                                .read(cx)
+                                .project()
+                                .read(cx)
+                                .visible_worktrees(cx)
+                                .map(|w| w.read(cx).abs_path().to_path_buf())
+                                .collect();
+                            if !roots.is_empty() {
+                                init_workspace_deployment_roots(&roots, cx);
                                 return cx.has_global::<DeployShared>() && !cx.global::<DeployShared>().servers.is_empty();
                             }
                         }
@@ -13602,7 +13616,7 @@ impl PhpPanel {
                 }
             }).detach();
             let ws_weak_user_save = ws_weak.clone();
-            cx.subscribe_self(move |_workspace, event: &workspace::Event, cx| {
+            cx.subscribe_self(move |workspace, event: &workspace::Event, cx| {
                 if let workspace::Event::UserSavedItem { item, .. } = event {
                     if let Some(item_handle) = item.upgrade() {
                         let abs_path = if let Some(diff_view) = item_handle.act_as::<git_ui_core::file_diff_view::FileDiffView>(cx) {
@@ -13616,15 +13630,11 @@ impl PhpPanel {
                                 })
                                 .or_else(|| {
                                     item_handle.project_path(cx).and_then(|pp| {
-                                        ws_weak_user_save.upgrade().and_then(|ws| {
-                                            ws.read(cx).project().read(cx).absolute_path(&pp, cx)
-                                        })
+                                        workspace.project().read(cx).absolute_path(&pp, cx)
                                     })
                                 })
                         } else if let Some(project_path) = item_handle.project_path(cx) {
-                            ws_weak_user_save.upgrade().and_then(|ws| {
-                                ws.read(cx).project().read(cx).absolute_path(&project_path, cx)
-                            })
+                            workspace.project().read(cx).absolute_path(&project_path, cx)
                         } else {
                             None
                         };
@@ -13635,7 +13645,6 @@ impl PhpPanel {
                 }
             }).detach();
 
-            let project = workspace.project().clone();
             let buffer_store = project.read(cx).buffer_store().clone();
             let ws_weak_buffers = ws_weak.clone();
 
@@ -13643,7 +13652,7 @@ impl PhpPanel {
                 let ws_weak = ws_weak_buffers.clone();
                 move |buffer: &Entity<language::Buffer>, cx: &mut Context<Workspace>| {
                     let ws_weak = ws_weak.clone();
-                    cx.subscribe(buffer, move |_workspace, buffer, event: &language::BufferEvent, cx| {
+                    cx.subscribe(buffer, move |workspace, buffer, event: &language::BufferEvent, cx| {
                         if matches!(event, language::BufferEvent::Saved) {
                             let abs_path = if let Some(file) = buffer.read(cx).file() {
                                 file.file_system_abs_path(cx)
@@ -13655,7 +13664,7 @@ impl PhpPanel {
                                 None
                             }.or_else(|| {
                                 buffer.read(cx).project_path(cx).and_then(|pp| {
-                                    ws_weak.upgrade().and_then(|ws| ws.read(cx).project().read(cx).absolute_path(&pp, cx))
+                                    workspace.project().read(cx).absolute_path(&pp, cx)
                                 })
                             });
                             if let Some(abs_path) = abs_path {
@@ -13675,13 +13684,6 @@ impl PhpPanel {
             cx.subscribe(&buffer_store, move |_workspace, _store, event: &project::buffer_store::BufferStoreEvent, cx| {
                 if let project::buffer_store::BufferStoreEvent::BufferAdded(buffer) = event {
                     subscribe_to_buffer_clone(buffer, cx);
-                }
-            }).detach();
-            cx.subscribe(&project, |workspace, _project, event: &project::Event, cx| {
-                if matches!(event, project::Event::WorktreeAdded(_) | project::Event::WorktreeUpdatedEntries(..)) {
-                    if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
-                        init_workspace_deployment(workspace, cx);
-                    }
                 }
             }).detach();
 
@@ -27190,15 +27192,6 @@ impl Render for DeployServerIndicator {
                     .into_any_element()
             }
             DeployTransferState::Idle => {
-                if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
-                    if let Some(ws) = self.workspace.upgrade() {
-                        let root = resolve_deploy_root(&ws.read(cx), cx);
-                        if let Some(root) = root {
-                            sync_deploy_shared_for_root(&root, cx);
-                        }
-                    }
-                }
-
                 if !cx.has_global::<DeployShared>() {
                     return div().into_any_element();
                 }
@@ -27365,12 +27358,23 @@ impl StatusItemView for DeployServerIndicator {
         cx: &mut Context<Self>,
     ) {
         if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
-            if let Some(ws) = self.workspace.upgrade() {
-                let root = resolve_deploy_root(&ws.read(cx), cx);
-                if let Some(root) = root {
-                    sync_deploy_shared_for_root(&root, cx);
+            let ws_weak = self.workspace.clone();
+            cx.defer(move |cx| {
+                if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
+                    if let Some(ws) = ws_weak.upgrade() {
+                        let roots = ws
+                            .read(cx)
+                            .project()
+                            .read(cx)
+                            .visible_worktrees(cx)
+                            .map(|w| w.read(cx).abs_path().to_path_buf())
+                            .collect::<Vec<_>>();
+                        if !roots.is_empty() {
+                            init_workspace_deployment_roots(&roots, cx);
+                        }
+                    }
                 }
-            }
+            });
         }
     }
 
