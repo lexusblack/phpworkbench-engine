@@ -87,6 +87,7 @@ pub struct CommitView {
     remote: Option<GitRemote>,
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
+    commit_files: Vec<RepoPath>,
     _load_diff_task: Task<Result<()>>,
 }
 
@@ -228,6 +229,9 @@ impl CommitView {
                 let mut commit_diff = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
 
+                let commit_files: Vec<RepoPath> =
+                    commit_diff.files.iter().map(|f| f.path.clone()).collect();
+
                 // Filter to specific file if requested
                 if let Some(ref filter_path) = file_filter {
                     commit_diff.files.retain(|f| &f.path == filter_path);
@@ -250,6 +254,7 @@ impl CommitView {
                                 workspace_handle,
                                 stash,
                                 file_filter,
+                                commit_files,
                                 window,
                                 cx,
                             )
@@ -312,6 +317,7 @@ impl CommitView {
         workspace: WeakEntity<Workspace>,
         stash: Option<usize>,
         file_filter: Option<RepoPath>,
+        commit_files: Vec<RepoPath>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -332,9 +338,15 @@ impl CommitView {
             )
         });
 
+        let initial_diff_style = if file_filter.is_some() {
+            DiffViewStyle::Split
+        } else {
+            EditorSettings::get_global(cx).diff_view_style
+        };
+
         let editor = cx.new(|cx| {
             let editor = SplittableEditor::new(
-                EditorSettings::get_global(cx).diff_view_style,
+                initial_diff_style,
                 multibuffer.clone(),
                 project.clone(),
                 workspace_entity.clone(),
@@ -542,6 +554,7 @@ impl CommitView {
             remote,
             is_shallow_boundary,
             file_filter,
+            commit_files,
             _load_diff_task: load_diff_task,
         }
     }
@@ -1399,6 +1412,7 @@ impl Item for CommitView {
                 remote: self.remote.clone(),
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
+                commit_files: self.commit_files.clone(),
                 _load_diff_task: Task::ready(Ok(())),
             }
         })))
@@ -1424,9 +1438,18 @@ impl Render for CommitView {
                     .unwrap_or("")
                     .to_string();
                 let rel_path = path.as_unix_str().to_string();
+                let total_files = self.commit_files.len();
+                let current_idx = self.commit_files.iter().position(|p| p == path);
+                let prev_file = current_idx
+                    .and_then(|ix| ix.checked_sub(1))
+                    .and_then(|ix| self.commit_files.get(ix).cloned());
+                let next_file = current_idx
+                    .and_then(|ix| self.commit_files.get(ix + 1).cloned());
+                let nav_label = current_idx.map(|ix| format!("{}/{total_files} files", ix + 1));
+
                 h_flex()
                     .w_full()
-                    .h(px(28.))
+                    .h(px(30.))
                     .px_3()
                     .gap_2()
                     .items_center()
@@ -1439,6 +1462,67 @@ impl Render for CommitView {
                             .gap_2()
                             .items_center()
                             .min_w_0()
+                            .when(total_files > 1, |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .pr_2()
+                                        .border_r_1()
+                                        .border_color(cx.theme().colors().border_variant)
+                                        .child(
+                                            IconButton::new(
+                                                "commit-diff-prev-file",
+                                                IconName::ArrowLeft,
+                                            )
+                                            .icon_size(IconSize::XSmall)
+                                            .disabled(prev_file.is_none())
+                                            .tooltip(Tooltip::text("Previous File in Commit"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(target) = prev_file.clone() {
+                                                    CommitView::open(
+                                                        this.commit.sha.to_string(),
+                                                        this.repository.downgrade(),
+                                                        this.workspace.clone(),
+                                                        this.stash,
+                                                        Some(target),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        )
+                                        .when_some(nav_label.clone(), |r, label| {
+                                            r.child(
+                                                Label::new(label)
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted),
+                                            )
+                                        })
+                                        .child(
+                                            IconButton::new(
+                                                "commit-diff-next-file",
+                                                IconName::ArrowRight,
+                                            )
+                                            .icon_size(IconSize::XSmall)
+                                            .disabled(next_file.is_none())
+                                            .tooltip(Tooltip::text("Next File in Commit"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(target) = next_file.clone() {
+                                                    CommitView::open(
+                                                        this.commit.sha.to_string(),
+                                                        this.repository.downgrade(),
+                                                        this.workspace.clone(),
+                                                        this.stash,
+                                                        Some(target),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        ),
+                                )
+                            })
                             .child(
                                 Icon::new(IconName::GitCommit)
                                     .size(IconSize::XSmall)

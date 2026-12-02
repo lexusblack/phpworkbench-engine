@@ -1353,7 +1353,7 @@ impl Dock {
 
     pub fn render_left_tool_window_stripe(
         &self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &App,
     ) -> impl IntoElement {
         let colors = cx.theme().colors();
@@ -1377,6 +1377,12 @@ impl Dock {
             let ws = ws.read(cx);
             ws.bottom_dock().read(cx).is_open()
                 && ws.bottom_dock().read(cx).visible_panel().is_some_and(|p| p.panel_key() == "TerminalPanel")
+        });
+
+        let is_git_log_active = self.workspace.upgrade().map_or(false, |ws| {
+            let ws = ws.read(cx);
+            ws.bottom_dock().read(cx).is_open()
+                && ws.bottom_dock().read(cx).visible_panel().is_some_and(|p| p.panel_key() == "GitLogPanel")
         });
 
         let focus_handle = self.focus_handle(cx);
@@ -1507,8 +1513,19 @@ impl Dock {
                 ui::IconName::Terminal,
                 platform_tooltip("Terminal (⌥F12)", "Terminal (Alt+F12)"),
                 is_terminal_active,
-                |_, window, cx| {
-                    window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
+                {
+                    let is_active = is_terminal_active;
+                    move |_, window, cx| {
+                        if is_active {
+                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
+                        } else if let Ok(action) =
+                            cx.build_action("terminal_panel::ToggleFocus", None)
+                        {
+                            window.dispatch_action(action, cx);
+                        } else {
+                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
+                        }
+                    }
                 },
                 cx,
             ))
@@ -1525,21 +1542,20 @@ impl Dock {
                 },
                 cx,
             ))
-            // 5. Git Log / Branches
+            // 5. Git Log / Branches (PhpStorm-style bottom 3-pane Git Log tool window)
             .child(self.render_stripe_button(
                 "left-stripe-git-log",
                 ui::IconName::GitBranch,
                 platform_tooltip("Git Log & Branches (⌘9)", "Git Log & Branches (Alt+9)"),
-                false,
+                is_git_log_active,
                 {
-                    let git_action = git_panel_ix
-                        .and_then(|ix| self.panel_entries.get(ix))
-                        .map(|entry| entry.panel.toggle_action(window, cx));
+                    let is_active = is_git_log_active;
                     move |_, window, cx| {
-                        if let Some(action) = &git_action {
-                            window.dispatch_action(action.boxed_clone(), cx);
-                        }
-                        if let Ok(action) = cx.build_action("git_panel::ActivateHistoryTab", None) {
+                        if is_active {
+                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
+                        } else if let Ok(action) =
+                            cx.build_action("git_log_panel::ToggleGitLogPanel", None)
+                        {
                             window.dispatch_action(action, cx);
                         }
                     }

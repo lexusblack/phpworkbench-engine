@@ -7662,7 +7662,14 @@ impl GitPanel {
                     &focus_handle,
                 ))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_active_tab(set_active_tab, window, cx)
+                    if set_active_tab == GitPanelTab::History {
+                        window.dispatch_action(
+                            Box::new(crate::git_log_panel::ToggleGitLogPanel),
+                            cx,
+                        );
+                    } else {
+                        this.set_active_tab(set_active_tab, window, cx)
+                    }
                 }))
         };
 
@@ -8414,7 +8421,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_active_tab(GitPanelTab::History, window, cx);
+        window.dispatch_action(Box::new(crate::git_log_panel::ToggleGitLogPanel), cx);
     }
     pub fn activate_stash_tab(
         &mut self,
