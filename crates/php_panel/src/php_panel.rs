@@ -3,18 +3,20 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    time::SystemTime,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 use time::OffsetDateTime;
 
 use anyhow::Result;
-use async_tungstenite::tokio::connect_async;
+use async_tungstenite::tokio::connect_async_with_tls_connector;
 use async_tungstenite::tungstenite::client::IntoClientRequest;
 use async_tungstenite::tungstenite::http::HeaderValue;
 use async_tungstenite::tungstenite::Message as WsMessage;
-use futures::{SinkExt as _, StreamExt as _};
+use futures::{AsyncReadExt as _, SinkExt as _, StreamExt as _};
 use gpui_tokio::Tokio;
+use http_client::{AsyncBody, HttpClient as _};
 use editor::{Editor, EditorElement, EditorEvent, EditorStyle, actions as editor_actions};
 use menu;
 use file_icons::FileIcons;
@@ -52,12 +54,18 @@ mod database_console_view;
 mod remote_view;
 pub mod remote_file_banner;
 mod idea_importer;
+mod pusher;
 
 pub use remote_file_banner::RemoteFileBanner;
 use http_client_view::HttpClientView;
 use database_console_view::DatabaseConsoleView;
 use remote_view::RemoteView;
 use table_view::{DatabaseTableView, TableTabTarget};
+use pusher::{
+    PUSHER_PONG_FRAME, PusherConfig, build_client_event_frame,
+    build_pusher_http_trigger_request, build_pusher_ws_url, build_subscribe_frame,
+    build_unsubscribe_frame, extract_pusher_socket_id, is_pusher_ping, merge_pusher_env,
+};
 
 pub fn resolve_helper_tool(name: &str) -> PathBuf {
     let exe_suffix = std::env::consts::EXE_SUFFIX;
@@ -13006,6 +13014,7 @@ pub(crate) fn first_non_empty_line<'a>(lines: impl Iterator<Item = &'a str>) -> 
 #[serde(rename_all = "kebab-case")]
 enum HttpSubTab {
     Message,
+    Pusher,
     Params,
     Authorization,
     Headers,
@@ -13015,8 +13024,9 @@ enum HttpSubTab {
 }
 
 impl HttpSubTab {
-    const ALL: [HttpSubTab; 7] = [
+    const ALL: [HttpSubTab; 8] = [
         HttpSubTab::Message,
+        HttpSubTab::Pusher,
         HttpSubTab::Params,
         HttpSubTab::Authorization,
         HttpSubTab::Headers,
@@ -13034,8 +13044,9 @@ impl HttpSubTab {
         HttpSubTab::Settings,
     ];
 
-    const WS_TABS: [HttpSubTab; 5] = [
+    const WS_TABS: [HttpSubTab; 6] = [
         HttpSubTab::Message,
+        HttpSubTab::Pusher,
         HttpSubTab::Params,
         HttpSubTab::Authorization,
         HttpSubTab::Headers,
@@ -13045,6 +13056,7 @@ impl HttpSubTab {
     fn label(self) -> &'static str {
         match self {
             HttpSubTab::Message => "Message",
+            HttpSubTab::Pusher => "Pusher",
             HttpSubTab::Params => "Params",
             HttpSubTab::Authorization => "Auth",
             HttpSubTab::Headers => "Headers",
@@ -13057,6 +13069,7 @@ impl HttpSubTab {
     fn tooltip(self) -> &'static str {
         match self {
             HttpSubTab::Message => "WebSocket message payload",
+            HttpSubTab::Pusher => "Pusher / Soketi / Laravel Reverb",
             HttpSubTab::Params => "Query parameters",
             HttpSubTab::Authorization => "Authentication credentials",
             HttpSubTab::Headers => "Request headers",
@@ -13324,6 +13337,8 @@ struct HttpRequestSettings {
     timeout_secs: u32,
     #[serde(default = "default_true")]
     verify_tls: bool,
+    #[serde(default)]
+    pusher: PusherConfig,
 }
 
 fn default_body_kind() -> HttpBodyKind {
@@ -13354,6 +13369,7 @@ impl Default for HttpRequestSettings {
             follow_redirects: false,
             timeout_secs: default_timeout(),
             verify_tls: true,
+            pusher: PusherConfig::default(),
         }
     }
 }
@@ -13399,6 +13415,16 @@ struct HttpBuilderEditors {
     auth_password: Entity<Editor>,
     auth_token: Entity<Editor>,
     timeout: Entity<Editor>,
+    pusher_host: Entity<Editor>,
+    pusher_port: Entity<Editor>,
+    pusher_app_id: Entity<Editor>,
+    pusher_app_key: Entity<Editor>,
+    pusher_app_secret: Entity<Editor>,
+    pusher_cluster: Entity<Editor>,
+    pusher_channel: Entity<Editor>,
+    pusher_event_name: Entity<Editor>,
+    pusher_presence_user_id: Entity<Editor>,
+    pusher_presence_user_info: Entity<Editor>,
     params: Vec<PairEditors>,
     headers: Vec<PairEditors>,
     body_fields: Vec<PairEditors>,
@@ -13530,6 +13556,9 @@ pub struct PhpPanel {
     pub(crate) ws_task: Option<Task<()>>,
     pub(crate) ws_handshake: Option<WsHandshakeInfo>,
     pub(crate) ws_response_tab: WsResponseTab,
+    pub(crate) ws_pusher: PusherConfig,
+    pub(crate) ws_pusher_socket_id: Option<String>,
+    pub(crate) ws_pusher_http_busy: bool,
     test_list_status: TestListStatus,
     test_files: Vec<String>,
     test_run: Option<TestRunState>,
@@ -14520,6 +14549,9 @@ impl PhpPanel {
                     ws_task: None,
                     ws_handshake: None,
                     ws_response_tab: WsResponseTab::Messages,
+                    ws_pusher: PusherConfig::default(),
+                    ws_pusher_socket_id: None,
+                    ws_pusher_http_busy: false,
                     test_list_status: TestListStatus::Unloaded,
                     test_files: Vec::new(),
                     test_run: None,
@@ -21447,6 +21479,16 @@ impl PhpPanel {
             .trim()
             .parse::<u32>()
             .unwrap_or(default_timeout());
+        self.ws_pusher.host = read(&editors.pusher_host);
+        self.ws_pusher.port = read(&editors.pusher_port);
+        self.ws_pusher.app_id = read(&editors.pusher_app_id);
+        self.ws_pusher.app_key = read(&editors.pusher_app_key);
+        self.ws_pusher.app_secret = read(&editors.pusher_app_secret);
+        self.ws_pusher.cluster = read(&editors.pusher_cluster);
+        self.ws_pusher.channel = read(&editors.pusher_channel);
+        self.ws_pusher.event_name = read(&editors.pusher_event_name);
+        self.ws_pusher.presence_user_id = read(&editors.pusher_presence_user_id);
+        self.ws_pusher.presence_user_info = read(&editors.pusher_presence_user_info);
     }
 
     fn ensure_http_pair_count(
@@ -21504,6 +21546,7 @@ impl PhpPanel {
         let auth = self.http_auth.clone();
         let raw_body = self.http_raw_body.clone();
         let timeout = self.http_timeout_secs.to_string();
+        let pusher = self.ws_pusher.clone();
         let rows_from_url = self.http_rows_from_url;
         let url_from_rows = self.http_url_from_rows;
         let rows_dirty = self.http_rows_dirty;
@@ -21563,6 +21606,16 @@ impl PhpPanel {
                     set(&editors.auth_token, &auth.token);
                     set(&editors.raw_body, &raw_body);
                     set(&editors.timeout, &timeout);
+                    set(&editors.pusher_host, &pusher.host);
+                    set(&editors.pusher_port, &pusher.port);
+                    set(&editors.pusher_app_id, &pusher.app_id);
+                    set(&editors.pusher_app_key, &pusher.app_key);
+                    set(&editors.pusher_app_secret, &pusher.app_secret);
+                    set(&editors.pusher_cluster, &pusher.cluster);
+                    set(&editors.pusher_channel, &pusher.channel);
+                    set(&editors.pusher_event_name, &pusher.event_name);
+                    set(&editors.pusher_presence_user_id, &pusher.presence_user_id);
+                    set(&editors.pusher_presence_user_info, &pusher.presence_user_info);
                 }
             }
             if url_from_rows {
@@ -21615,6 +21668,7 @@ impl PhpPanel {
         self.http_follow_redirects = draft.follow_redirects;
         self.http_timeout_secs = draft.timeout_secs;
         self.http_verify_tls = draft.verify_tls;
+        self.ws_pusher = draft.pusher.clone();
         self.http_active_url = draft.url.clone();
         self.http_rows_dirty = true;
         self.http_auth_dirty = true;
@@ -21652,6 +21706,7 @@ impl PhpPanel {
             follow_redirects: self.http_follow_redirects,
             timeout_secs: self.http_timeout_secs,
             verify_tls: self.http_verify_tls,
+            pusher: self.ws_pusher.clone(),
         };
         self.http_settings_file.draft = Some(settings.clone());
         if let Some(request) = self.http_active_request.clone() {
@@ -21907,6 +21962,23 @@ impl PhpPanel {
             let auth_password = cx.new(|cx| Editor::single_line(window, cx));
             let auth_token = cx.new(|cx| Editor::single_line(window, cx));
             let timeout = cx.new(|cx| Editor::single_line(window, cx));
+            let make_pusher_editor = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut ed = Editor::single_line(window, cx);
+                    ed.set_placeholder_text(placeholder, window, cx);
+                    ed
+                })
+            };
+            let pusher_host = make_pusher_editor("ws.example.com (blank = pusher.com)", window, cx);
+            let pusher_port = make_pusher_editor("443", window, cx);
+            let pusher_app_id = make_pusher_editor("PUSHER_APP_ID", window, cx);
+            let pusher_app_key = make_pusher_editor("PUSHER_APP_KEY", window, cx);
+            let pusher_app_secret = make_pusher_editor("PUSHER_APP_SECRET", window, cx);
+            let pusher_cluster = make_pusher_editor("mt1", window, cx);
+            let pusher_channel = make_pusher_editor("my-channel / private-* / presence-*", window, cx);
+            let pusher_event_name = make_pusher_editor("client-message / App\\Events\\...", window, cx);
+            let pusher_presence_user_id = make_pusher_editor("1", window, cx);
+            let pusher_presence_user_info = make_pusher_editor(r#"{"name":"PhpWorkbench"}"#, window, cx);
 
             let url_sub = cx.subscribe(&url, |this: &mut Self, editor, event, cx| {
                 if this.http_sync_guard {
@@ -21986,6 +22058,35 @@ impl PhpPanel {
             self._subscriptions.push(url_sub);
             self._subscriptions.push(raw_body_sub);
             self._subscriptions.extend(auth_subs);
+            for ed in [
+                &pusher_host,
+                &pusher_port,
+                &pusher_app_id,
+                &pusher_app_key,
+                &pusher_app_secret,
+                &pusher_cluster,
+                &pusher_channel,
+                &pusher_event_name,
+                &pusher_presence_user_id,
+                &pusher_presence_user_info,
+            ] {
+                let sub = cx.subscribe(ed, |this: &mut Self, _, event, cx| {
+                    if !this.http_sync_guard {
+                        match event {
+                            EditorEvent::BufferEdited => {
+                                this.sync_http_state_from_editors(cx);
+                                cx.notify();
+                            }
+                            EditorEvent::Blurred => {
+                                this.sync_http_state_from_editors(cx);
+                                this.persist_http_settings(cx);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                self._subscriptions.push(sub);
+            }
 
             let params = vec![self.new_http_pair(window, cx, HttpPairKind::Params)];
             let headers = vec![self.new_http_pair(window, cx, HttpPairKind::Headers)];
@@ -22029,6 +22130,24 @@ impl PhpPanel {
             timeout.update(cx, |editor, cx| {
                 editor.set_text(self.http_timeout_secs.to_string(), window, cx);
             });
+            for (ed, val) in [
+                (&pusher_host, &self.ws_pusher.host),
+                (&pusher_port, &self.ws_pusher.port),
+                (&pusher_app_id, &self.ws_pusher.app_id),
+                (&pusher_app_key, &self.ws_pusher.app_key),
+                (&pusher_app_secret, &self.ws_pusher.app_secret),
+                (&pusher_cluster, &self.ws_pusher.cluster),
+                (&pusher_channel, &self.ws_pusher.channel),
+                (&pusher_event_name, &self.ws_pusher.event_name),
+                (&pusher_presence_user_id, &self.ws_pusher.presence_user_id),
+                (&pusher_presence_user_info, &self.ws_pusher.presence_user_info),
+            ] {
+                if !val.is_empty() {
+                    ed.update(cx, |editor, cx| {
+                        editor.set_text(val.clone(), window, cx);
+                    });
+                }
+            }
 
             self.http_builder = Some(HttpBuilderEditors {
                 url,
@@ -22039,6 +22158,16 @@ impl PhpPanel {
                 auth_password,
                 auth_token,
                 timeout,
+                pusher_host,
+                pusher_port,
+                pusher_app_id,
+                pusher_app_key,
+                pusher_app_secret,
+                pusher_cluster,
+                pusher_channel,
+                pusher_event_name,
+                pusher_presence_user_id,
+                pusher_presence_user_info,
                 params,
                 headers,
                 body_fields,
@@ -22103,6 +22232,7 @@ impl PhpPanel {
         self.http_follow_redirects = settings.follow_redirects;
         self.http_timeout_secs = settings.timeout_secs;
         self.http_verify_tls = settings.verify_tls;
+        self.ws_pusher = settings.pusher;
         self.http_active_request = Some(request.clone());
         self.http_active_url = loaded_url.clone();
         self.http_rows_dirty = true;
@@ -22772,6 +22902,7 @@ impl PhpPanel {
 
         let content = match self.http_subtab {
             HttpSubTab::Message => self.render_ws_message_tab(window, cx),
+            HttpSubTab::Pusher => self.render_ws_pusher_tab(window, cx),
             HttpSubTab::Params => v_flex()
                 .id("http-params")
                 .w_full()
@@ -23510,6 +23641,7 @@ impl PhpPanel {
             "PATCH" => (gpui::rgb(0xab7df6), gpui::rgba(0xab7df626)),
             "DELETE" => (gpui::rgb(0xe05555), gpui::rgba(0xe0555526)),
             "WS" => (gpui::rgb(0x26c6da), gpui::rgba(0x26c6da26)),
+            "WSS" => (gpui::rgb(0x26a69a), gpui::rgba(0x26a69a26)),
             _ => (gpui::rgb(0x9da5b4), gpui::rgba(0x9da5b426)),
         };
         let trigger = Button::new("http-center-method-trigger", method.clone())
@@ -23522,7 +23654,7 @@ impl PhpPanel {
                     .color(Color::Custom(method_text_color.into())),
             )
             .style(ButtonStyle::Subtle)
-            .tooltip(Tooltip::text("HTTP method"));
+            .tooltip(Tooltip::text("HTTP / WebSocket method"));
         let method_menu = PopoverMenu::new("http-center-method-menu")
             .menu(move |window, cx| {
                 let panel = panel.clone();
@@ -23535,10 +23667,42 @@ impl PhpPanel {
                         menu = menu.item(
                             ui::ContextMenuEntry::new(chosen.clone())
                                 .toggleable(ui::IconPosition::Start, is_active)
-                                .handler(move |_window: &mut Window, cx: &mut App| {
+                                .handler(move |window: &mut Window, cx: &mut App| {
                                     if let Some(panel) = menu_panel.upgrade() {
                                         panel.update(cx, |panel, cx| {
                                             panel.http_method = chosen.clone();
+                                            let is_ws_choice = chosen.eq_ignore_ascii_case("WS")
+                                                || chosen.eq_ignore_ascii_case("WSS");
+                                            if is_ws_choice && !HttpSubTab::WS_TABS.contains(&panel.http_subtab) {
+                                                panel.http_subtab = HttpSubTab::Message;
+                                            }
+                                            if is_ws_choice {
+                                                if let Some(editors) = panel.http_builder.as_ref() {
+                                                    let cur = editors.url.read(cx).text(cx);
+                                                    let trimmed = cur.trim();
+                                                    let rewritten = if chosen.eq_ignore_ascii_case("WSS") {
+                                                        if let Some(rest) = trimmed.strip_prefix("ws://") {
+                                                            Some(format!("wss://{rest}"))
+                                                        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+                                                            Some(format!("wss://{rest}"))
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+                                                        Some(format!("ws://{rest}"))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(new_url) = rewritten {
+                                                        panel.http_active_url = new_url.clone();
+                                                        panel.http_sync_guard = true;
+                                                        editors.url.update(cx, |ed, cx| {
+                                                            ed.set_text(new_url, window, cx);
+                                                        });
+                                                        panel.http_sync_guard = false;
+                                                    }
+                                                }
+                                            }
                                             panel.persist_http_settings(cx);
                                             cx.notify();
                                         });
@@ -23610,11 +23774,15 @@ impl PhpPanel {
                     .on_click(cx.listener(|this, _, _window, cx| {
                         this.ws_disconnect(cx);
                     })),
-                WsStatus::Connecting => Button::new("http-center-ws-connecting", "Connecting…")
+                WsStatus::Connecting => Button::new("http-center-ws-connecting", "Cancel")
                     .size(ButtonSize::Medium)
                     .label_size(LabelSize::Custom(PANEL_TEXT_REMS))
-                    .style(ButtonStyle::Filled)
-                    .disabled(true),
+                    .style(ButtonStyle::Subtle)
+                    .color(Color::Warning)
+                    .tooltip(Tooltip::text("Cancel connection attempt"))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.ws_disconnect(cx);
+                    })),
                 WsStatus::Disconnected => Button::new("http-center-ws-connect", "Connect")
                     .size(ButtonSize::Medium)
                     .label_size(LabelSize::Custom(PANEL_TEXT_REMS))
@@ -23715,6 +23883,7 @@ impl PhpPanel {
 
         let content = match self.http_subtab {
             HttpSubTab::Message => self.render_ws_message_tab(window, cx),
+            HttpSubTab::Pusher => self.render_ws_pusher_tab(window, cx),
             HttpSubTab::Params => v_flex()
                 .id("http-center-params")
                 .w_full()
@@ -24341,6 +24510,355 @@ impl PhpPanel {
                     .child(send_btn)
                     .child(beautify_ws_btn)
                     .child(clear_btn),
+            )
+            .into_any_element()
+    }
+
+    fn render_ws_pusher_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors().clone();
+        let editors = self.http_builder.as_ref().expect("http editors");
+        let host_ed = editors.pusher_host.clone();
+        let port_ed = editors.pusher_port.clone();
+        let app_id_ed = editors.pusher_app_id.clone();
+        let app_key_ed = editors.pusher_app_key.clone();
+        let app_secret_ed = editors.pusher_app_secret.clone();
+        let cluster_ed = editors.pusher_cluster.clone();
+        let channel_ed = editors.pusher_channel.clone();
+        let event_ed = editors.pusher_event_name.clone();
+        let presence_uid_ed = editors.pusher_presence_user_id.clone();
+        let presence_info_ed = editors.pusher_presence_user_info.clone();
+
+        let is_connected = self.ws_status == WsStatus::Connected;
+        let uses_tls = self.ws_pusher.uses_tls();
+        let socket_id = self.ws_pusher_socket_id.clone();
+        let http_busy = self.ws_pusher_http_busy;
+        let preview_url = build_pusher_ws_url(&self.ws_pusher);
+
+        let field_box = |label: &'static str,
+                         editor: &Entity<Editor>,
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
+            let focused = editor.read(cx).focus_handle(cx).is_focused(window);
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::Custom(Rems(0.75)))
+                        .weight(FontWeight::MEDIUM)
+                        .color(Color::Muted),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(if focused {
+                            colors.border_focused
+                        } else {
+                            colors.border_variant
+                        })
+                        .bg(colors.editor_background)
+                        .cursor_text()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(dialog_editor_element(editor, cx)),
+                        ),
+                )
+        };
+
+        let host_field = field_box("PUSHER_HOST", &host_ed, window, cx);
+        let port_field = field_box("PUSHER_PORT", &port_ed, window, cx);
+        let cluster_field = field_box("PUSHER_APP_CLUSTER", &cluster_ed, window, cx);
+        let app_id_field = field_box("PUSHER_APP_ID", &app_id_ed, window, cx);
+        let app_key_field = field_box("PUSHER_APP_KEY", &app_key_ed, window, cx);
+        let app_secret_field = field_box("PUSHER_APP_SECRET", &app_secret_ed, window, cx);
+        let channel_field = field_box("Channel (public / private-* / presence-*)", &channel_ed, window, cx);
+        let event_field = field_box("Event Name", &event_ed, window, cx);
+        let presence_uid_field = field_box("Presence user_id", &presence_uid_ed, window, cx);
+        let presence_info_field = field_box("Presence user_info (JSON)", &presence_info_ed, window, cx);
+
+        let scheme_selector = v_flex()
+            .flex_none()
+            .gap_0p5()
+            .child(
+                Label::new("PUSHER_SCHEME")
+                    .size(LabelSize::Custom(Rems(0.75)))
+                    .weight(FontWeight::MEDIUM)
+                    .color(Color::Muted),
+            )
+            .child(
+                h_flex()
+                    .h(px(28.))
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new("ws-pusher-scheme-https", "https (wss)")
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Custom(Rems(0.8)))
+                            .style(if uses_tls {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sync_http_state_from_editors(cx);
+                                this.ws_pusher.scheme = "https".to_string();
+                                if this.ws_pusher.port.trim() == "80" {
+                                    this.ws_pusher.port = "443".to_string();
+                                    this.sync_pusher_editors_from_state(window, cx);
+                                }
+                                this.persist_http_settings(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("ws-pusher-scheme-http", "http (ws)")
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Custom(Rems(0.8)))
+                            .style(if !uses_tls {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sync_http_state_from_editors(cx);
+                                this.ws_pusher.scheme = "http".to_string();
+                                if this.ws_pusher.port.trim() == "443" {
+                                    this.ws_pusher.port = "80".to_string();
+                                    this.sync_pusher_editors_from_state(window, cx);
+                                }
+                                this.persist_http_settings(cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        let socket_badge = if let Some(sid) = socket_id {
+            Label::new(format!("● socket_id: {sid}"))
+                .size(LabelSize::Custom(Rems(0.8)))
+                .weight(FontWeight::MEDIUM)
+                .color(Color::Success)
+        } else if is_connected {
+            Label::new("● Connected (waiting for pusher:connection_established)")
+                .size(LabelSize::Custom(Rems(0.8)))
+                .color(Color::Warning)
+        } else {
+            Label::new("Disconnected")
+                .size(LabelSize::Custom(Rems(0.8)))
+                .color(Color::Muted)
+        };
+
+        let is_presence_channel = self.ws_pusher.channel.trim().starts_with("presence-");
+
+        v_flex()
+            .id("ws-pusher-tab")
+            .w_full()
+            .gap_3()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(section_header("Pusher / Soketi / Laravel Reverb", cx))
+                    .child(div().flex_1())
+                    .child(socket_badge)
+                    .child(
+                        Button::new("ws-pusher-load-env", "Import .env")
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Custom(Rems(0.8)))
+                            .style(ButtonStyle::Subtle)
+                            .tooltip(Tooltip::text(
+                                "Read PUSHER_* / REVERB_* keys from project root .env file",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ws_pusher_import_from_project_env(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ws-pusher-paste-env", "Paste .env")
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Custom(Rems(0.8)))
+                            .style(ButtonStyle::Subtle)
+                            .tooltip(Tooltip::text(
+                                "Parse PUSHER_* / REVERB_* lines from clipboard",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ws_pusher_import_from_clipboard(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_end()
+                    .child(host_field)
+                    .child(div().w(px(90.)).flex_none().child(port_field))
+                    .child(scheme_selector)
+                    .child(div().w(px(95.)).flex_none().child(cluster_field)),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_end()
+                    .child(app_id_field)
+                    .child(app_key_field)
+                    .child(app_secret_field),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_sm()
+                    .bg(colors.editor_background)
+                    .border_1()
+                    .border_color(colors.border_variant)
+                    .child(
+                        Label::new(match &preview_url {
+                            Ok(u) => u.clone(),
+                            Err(msg) => msg.clone(),
+                        })
+                        .size(LabelSize::Custom(Rems(0.78)))
+                        .color(if preview_url.is_ok() {
+                            Color::Default
+                        } else {
+                            Color::Muted
+                        })
+                        .truncate()
+                        .flex_1(),
+                    )
+                    .child(
+                        Button::new("ws-pusher-apply-only", "Apply URL")
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Custom(Rems(0.8)))
+                            .style(ButtonStyle::Subtle)
+                            .disabled(preview_url.is_err())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ws_pusher_apply_url(false, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ws-pusher-connect", "Connect Pusher")
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Custom(Rems(0.8)))
+                            .style(ButtonStyle::Filled)
+                            .disabled(preview_url.is_err())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ws_pusher_apply_url(true, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(colors.border_variant)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_end()
+                            .child(channel_field)
+                            .child(
+                                Button::new("ws-pusher-subscribe", "Subscribe")
+                                    .size(ButtonSize::Medium)
+                                    .label_size(LabelSize::Custom(Rems(0.82)))
+                                    .style(ButtonStyle::Filled)
+                                    .disabled(!is_connected)
+                                    .tooltip(Tooltip::text(
+                                        "Send pusher:subscribe (auto-signs private-* and presence-* with HMAC-SHA256)",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ws_pusher_subscribe(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ws-pusher-unsubscribe", "Unsubscribe")
+                                    .size(ButtonSize::Medium)
+                                    .label_size(LabelSize::Custom(Rems(0.82)))
+                                    .style(ButtonStyle::Subtle)
+                                    .disabled(!is_connected)
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ws_pusher_unsubscribe(cx);
+                                    })),
+                            ),
+                    )
+                    .when(is_presence_channel, |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_end()
+                                .child(div().w(px(130.)).flex_none().child(presence_uid_field))
+                                .child(presence_info_field),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_end()
+                            .child(event_field)
+                            .child(
+                                Button::new("ws-pusher-client-event", "Send Client Event (WS)")
+                                    .size(ButtonSize::Medium)
+                                    .label_size(LabelSize::Custom(Rems(0.82)))
+                                    .style(ButtonStyle::Subtle)
+                                    .disabled(!is_connected)
+                                    .tooltip(Tooltip::text(
+                                        "Send client-* event over WebSocket using payload from Message tab",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ws_pusher_send_client_event(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(
+                                    "ws-pusher-http-trigger",
+                                    if http_busy {
+                                        "Triggering…"
+                                    } else {
+                                        "Trigger Server Event (HTTP)"
+                                    },
+                                )
+                                .size(ButtonSize::Medium)
+                                .label_size(LabelSize::Custom(Rems(0.82)))
+                                .style(ButtonStyle::Filled)
+                                .disabled(http_busy)
+                                .tooltip(Tooltip::text(
+                                    "POST signed /apps/{app_id}/events request using payload from Message tab",
+                                ))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ws_pusher_trigger_http_event(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        Label::new(
+                            "Event data is taken from the Message tab (defaults to {}). Private/presence channels are signed locally using PUSHER_APP_SECRET.",
+                        )
+                        .size(LabelSize::Custom(Rems(0.75)))
+                        .color(Color::Muted),
+                    ),
             )
             .into_any_element()
     }
@@ -25500,6 +26018,7 @@ impl PhpPanel {
             "PATCH" => (gpui::rgb(0xab7df6), gpui::rgba(0xab7df626)),
             "DELETE" => (gpui::rgb(0xe05555), gpui::rgba(0xe0555526)),
             "WS" => (gpui::rgb(0x26c6da), gpui::rgba(0x26c6da26)),
+            "WSS" => (gpui::rgb(0x26a69a), gpui::rgba(0x26a69a26)),
             _ => (gpui::rgb(0x9da5b4), gpui::rgba(0x9da5b426)),
         };
         let method_badge = h_flex()
@@ -25691,6 +26210,7 @@ impl PhpPanel {
                             "PATCH" => (gpui::rgb(0xab7df6), gpui::rgba(0xab7df626)),
                             "DELETE" => (gpui::rgb(0xe05555), gpui::rgba(0xe0555526)),
                             "WS" => (gpui::rgb(0x26c6da), gpui::rgba(0x26c6da26)),
+                            "WSS" => (gpui::rgb(0x26a69a), gpui::rgba(0x26a69a26)),
                             _ => (gpui::rgb(0x9da5b4), gpui::rgba(0x9da5b426)),
                         };
 
@@ -26075,7 +26595,9 @@ impl PhpPanel {
     }
 
     pub(crate) fn is_websocket_mode(&self, cx: &Context<Self>) -> bool {
-        if self.http_method.eq_ignore_ascii_case("WS") {
+        if self.http_method.eq_ignore_ascii_case("WS")
+            || self.http_method.eq_ignore_ascii_case("WSS")
+        {
             return true;
         }
         let url = self.current_http_url(cx);
@@ -26104,12 +26626,248 @@ impl PhpPanel {
         self.add_ws_message(false, format!("[System] {text}"), false);
     }
 
+    fn sync_pusher_editors_from_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.http_sync_guard = true;
+        if let Some(editors) = self.http_builder.as_ref() {
+            let mut set = |editor: &Entity<Editor>, value: &str| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_text(value.to_string(), window, cx);
+                });
+            };
+            set(&editors.pusher_host, &self.ws_pusher.host);
+            set(&editors.pusher_port, &self.ws_pusher.port);
+            set(&editors.pusher_app_id, &self.ws_pusher.app_id);
+            set(&editors.pusher_app_key, &self.ws_pusher.app_key);
+            set(&editors.pusher_app_secret, &self.ws_pusher.app_secret);
+            set(&editors.pusher_cluster, &self.ws_pusher.cluster);
+            set(&editors.pusher_channel, &self.ws_pusher.channel);
+            set(&editors.pusher_event_name, &self.ws_pusher.event_name);
+            set(&editors.pusher_presence_user_id, &self.ws_pusher.presence_user_id);
+            set(&editors.pusher_presence_user_info, &self.ws_pusher.presence_user_info);
+        }
+        self.http_sync_guard = false;
+    }
+
+    fn ws_pusher_import_from_project_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.worktree_root(cx);
+        let Some(root) = root else {
+            self.add_ws_system_message("No active project worktree found to read .env.".to_string());
+            cx.notify();
+            return;
+        };
+        let env_path = root.join(".env");
+        match std::fs::read_to_string(&env_path) {
+            Ok(contents) => {
+                self.sync_http_state_from_editors(cx);
+                let matched = merge_pusher_env(&mut self.ws_pusher, &contents);
+                if matched == 0 {
+                    self.add_ws_system_message(format!(
+                        "No PUSHER_* or REVERB_* variables found in {}",
+                        env_path.display()
+                    ));
+                } else {
+                    self.sync_pusher_editors_from_state(window, cx);
+                    self.persist_http_settings(cx);
+                    self.add_ws_system_message(format!(
+                        "Imported {matched} Pusher/Reverb variables from .env"
+                    ));
+                }
+            }
+            Err(err) => {
+                self.add_ws_system_message(format!(
+                    "Failed to read {}: {err}",
+                    env_path.display()
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn ws_pusher_import_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.add_ws_system_message("Clipboard is empty or does not contain text.".to_string());
+            cx.notify();
+            return;
+        };
+        self.sync_http_state_from_editors(cx);
+        let matched = merge_pusher_env(&mut self.ws_pusher, &text);
+        if matched == 0 {
+            self.add_ws_system_message(
+                "No PUSHER_* or REVERB_* variables found in clipboard text.".to_string(),
+            );
+        } else {
+            self.sync_pusher_editors_from_state(window, cx);
+            self.persist_http_settings(cx);
+            self.add_ws_system_message(format!(
+                "Imported {matched} Pusher/Reverb variables from clipboard."
+            ));
+        }
+        cx.notify();
+    }
+
+    fn ws_pusher_apply_url(&mut self, connect_now: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_http_state_from_editors(cx);
+        match build_pusher_ws_url(&self.ws_pusher) {
+            Ok(url) => {
+                let method = if self.ws_pusher.uses_tls() {
+                    "WSS".to_string()
+                } else {
+                    "WS".to_string()
+                };
+                self.http_method = method;
+                self.http_active_url = url.clone();
+                self.http_sync_guard = true;
+                if let Some(editors) = self.http_builder.as_ref() {
+                    editors.url.update(cx, |editor, cx| {
+                        editor.set_text(url.clone(), window, cx);
+                    });
+                }
+                self.http_sync_guard = false;
+                let (_, rows) = parse_url_query(&url);
+                self.http_params = rows;
+                self.http_rows_from_url = true;
+                self.http_url_from_rows = false;
+                self.http_rows_dirty = true;
+                self.persist_http_settings(cx);
+                if connect_now {
+                    if self.ws_status != WsStatus::Disconnected {
+                        self.ws_disconnect(cx);
+                    }
+                    self.ws_connect(window, cx);
+                } else {
+                    self.add_ws_system_message(format!("Applied Pusher URL: {url}"));
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.add_ws_system_message(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn ws_pusher_subscribe(&mut self, cx: &mut Context<Self>) {
+        self.sync_http_state_from_editors(cx);
+        self.persist_http_settings(cx);
+        let channel = self.ws_pusher.channel.clone();
+        match build_subscribe_frame(&self.ws_pusher, self.ws_pusher_socket_id.as_deref(), &channel) {
+            Ok(frame) => self.ws_send_message(frame, cx),
+            Err(err) => {
+                self.add_ws_system_message(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn ws_pusher_unsubscribe(&mut self, cx: &mut Context<Self>) {
+        self.sync_http_state_from_editors(cx);
+        self.persist_http_settings(cx);
+        let channel = self.ws_pusher.channel.clone();
+        match build_unsubscribe_frame(&channel) {
+            Ok(frame) => self.ws_send_message(frame, cx),
+            Err(err) => {
+                self.add_ws_system_message(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn ws_pusher_send_client_event(&mut self, cx: &mut Context<Self>) {
+        self.sync_http_state_from_editors(cx);
+        self.persist_http_settings(cx);
+        let channel = self.ws_pusher.channel.clone();
+        let event_name = self.ws_pusher.event_name.clone();
+        let payload = self.http_raw_body.clone();
+        match build_client_event_frame(&channel, &event_name, &payload) {
+            Ok(frame) => self.ws_send_message(frame, cx),
+            Err(err) => {
+                self.add_ws_system_message(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn ws_pusher_trigger_http_event(&mut self, cx: &mut Context<Self>) {
+        if self.ws_pusher_http_busy {
+            return;
+        }
+        self.sync_http_state_from_editors(cx);
+        self.persist_http_settings(cx);
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let channel = self.ws_pusher.channel.clone();
+        let event_name = self.ws_pusher.event_name.clone();
+        let payload = self.http_raw_body.clone();
+
+        let (signed_url, body) = match build_pusher_http_trigger_request(
+            &self.ws_pusher,
+            &channel,
+            &event_name,
+            &payload,
+            timestamp,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.add_ws_system_message(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.ws_pusher_http_busy = true;
+        self.add_ws_message(
+            true,
+            format!("[Pusher HTTP POST] {signed_url}\n{body}"),
+            false,
+        );
+        cx.notify();
+
+        let request_task = cx.background_spawn(async move {
+            let client = reqwest_client::ReqwestClient::new();
+            let mut resp = client
+                .post_json(&signed_url, AsyncBody::from(body))
+                .await
+                .map_err(|err| err.to_string())?;
+            let status = resp.status().as_u16();
+            let mut resp_text = String::new();
+            let _ = resp.body_mut().read_to_string(&mut resp_text).await;
+            Ok::<(u16, String), String>((status, resp_text))
+        });
+
+        cx.spawn(async move |panel, cx| {
+            let result = request_task.await;
+            panel
+                .update(cx, |panel, cx| {
+                    panel.ws_pusher_http_busy = false;
+                    match result {
+                        Ok((status, resp_body)) => {
+                            let summary = if resp_body.trim().is_empty() {
+                                format!("Pusher HTTP trigger finished (HTTP {status})")
+                            } else {
+                                format!("Pusher HTTP trigger (HTTP {status}): {}", resp_body.trim())
+                            };
+                            panel.add_ws_system_message(summary);
+                        }
+                        Err(err) => {
+                            panel.add_ws_system_message(format!("Pusher HTTP trigger failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
     pub(crate) fn ws_disconnect(&mut self, cx: &mut Context<Self>) {
         if let Some(mut sender) = self.ws_send_channel.take() {
             let _ = sender.close();
         }
         self.ws_task = None;
         self.ws_status = WsStatus::Disconnected;
+        self.ws_pusher_socket_id = None;
         self.add_ws_system_message("Disconnected.".to_string());
         cx.notify();
     }
@@ -26156,17 +26914,23 @@ impl PhpPanel {
             &boundary,
         );
 
+        let prefer_wss = self.http_method.eq_ignore_ascii_case("WSS");
         let mut ws_url = composed.url.trim().to_string();
-        if ws_url.starts_with("http://") {
-            ws_url = format!("ws://{}", &ws_url["http://".len()..]);
-        } else if ws_url.starts_with("https://") {
-            ws_url = format!("wss://{}", &ws_url["https://".len()..]);
-        } else if !ws_url.starts_with("ws://") && !ws_url.starts_with("wss://") {
-            ws_url = format!("ws://{ws_url}");
+        if let Some(rest) = ws_url.strip_prefix("http://") {
+            ws_url = format!("{}://{rest}", if prefer_wss { "wss" } else { "ws" });
+        } else if let Some(rest) = ws_url.strip_prefix("https://") {
+            ws_url = format!("wss://{rest}");
+        } else if let Some(rest) = ws_url.strip_prefix("ws://") {
+            if prefer_wss {
+                ws_url = format!("wss://{rest}");
+            }
+        } else if !ws_url.starts_with("wss://") {
+            ws_url = format!("{}://{ws_url}", if prefer_wss { "wss" } else { "ws" });
         }
 
         let req_headers = composed.headers.clone();
         self.ws_status = WsStatus::Connecting;
+        self.ws_pusher_socket_id = None;
         self.add_ws_system_message(format!("Connecting to {ws_url}…"));
         cx.notify();
 
@@ -26181,23 +26945,48 @@ impl PhpPanel {
             let mut request = match connect_url.as_str().into_client_request() {
                 Ok(req) => req,
                 Err(err) => {
-                    let _ = in_tx.unbounded_send(WsEvent::Closed(format!("Invalid WebSocket URL/request: {err}")));
+                    let _ = in_tx.unbounded_send(WsEvent::Closed(format!(
+                        "Invalid WebSocket URL/request: {err}"
+                    )));
                     return;
                 }
             };
             for (name, val) in &headers_for_req {
                 if let (Ok(hname), Ok(hval)) = (
-                    async_tungstenite::tungstenite::http::header::HeaderName::from_bytes(name.as_bytes()),
+                    async_tungstenite::tungstenite::http::header::HeaderName::from_bytes(
+                        name.as_bytes(),
+                    ),
                     HeaderValue::from_str(val),
                 ) {
                     request.headers_mut().insert(hname, hval);
                 }
             }
 
-            let (ws_stream, response) = match connect_async(request).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let _ = in_tx.unbounded_send(WsEvent::Closed(format!("Connection failed: {err}")));
+            let tls_connector = if connect_url.starts_with("wss://") {
+                Some(Arc::new(http_client_tls::tls_config()).into())
+            } else {
+                None
+            };
+
+            let connect_res = tokio::time::timeout(
+                Duration::from_secs(15),
+                connect_async_with_tls_connector(request, tls_connector),
+            )
+            .await;
+
+            let (ws_stream, response) = match connect_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = in_tx.unbounded_send(WsEvent::Closed(format!(
+                        "Connection failed: {err}"
+                    )));
+                    return;
+                }
+                Err(_) => {
+                    let _ = in_tx.unbounded_send(WsEvent::Closed(
+                        "Connection timed out after 15s (check host, port, and ws:// vs wss://)."
+                            .to_string(),
+                    ));
                     return;
                 }
             };
@@ -26215,7 +27004,9 @@ impl PhpPanel {
                 response_status: resp_status,
                 response_headers: resp_headers,
             }));
-            let _ = in_tx.unbounded_send(WsEvent::System(format!("Connected to WebSocket (HTTP {resp_status})")));
+            let _ = in_tx.unbounded_send(WsEvent::System(format!(
+                "Connected to WebSocket (HTTP {resp_status})"
+            )));
 
             let (mut write, mut read) = ws_stream.split();
             loop {
@@ -26233,7 +27024,11 @@ impl PhpPanel {
                     incoming = read.next() => {
                         match incoming {
                             Some(Ok(WsMessage::Text(txt))) => {
-                                let _ = in_tx.unbounded_send(WsEvent::Message { text: txt.to_string(), is_binary: false });
+                                let text = txt.to_string();
+                                if is_pusher_ping(&text) {
+                                    let _ = write.send(WsMessage::Text(PUSHER_PONG_FRAME.into())).await;
+                                }
+                                let _ = in_tx.unbounded_send(WsEvent::Message { text, is_binary: false });
                             }
                             Some(Ok(WsMessage::Binary(bin))) => {
                                 let text = String::from_utf8(bin.to_vec()).unwrap_or_else(|_| format!("<binary {} bytes>", bin.len()));
@@ -26267,29 +27062,37 @@ impl PhpPanel {
         let app_task = cx.spawn(async move |panel, cx| {
             let _tokio_guard = tokio_task;
             while let Some(event) = in_rx.next().await {
-                panel.update(cx, |panel, cx| {
-                    match event {
-                        WsEvent::Handshake(hs) => {
-                            panel.ws_status = WsStatus::Connected;
-                            panel.ws_handshake = Some(hs);
-                            cx.notify();
+                panel
+                    .update(cx, |panel, cx| {
+                        match event {
+                            WsEvent::Handshake(hs) => {
+                                panel.ws_status = WsStatus::Connected;
+                                panel.ws_handshake = Some(hs);
+                                cx.notify();
+                            }
+                            WsEvent::Message { text, is_binary } => {
+                                if !is_binary {
+                                    if let Some(socket_id) = extract_pusher_socket_id(&text) {
+                                        panel.ws_pusher_socket_id = Some(socket_id);
+                                    }
+                                }
+                                panel.add_ws_message(false, text, is_binary);
+                                cx.notify();
+                            }
+                            WsEvent::System(msg) => {
+                                panel.add_ws_system_message(msg);
+                                cx.notify();
+                            }
+                            WsEvent::Closed(reason) => {
+                                panel.ws_status = WsStatus::Disconnected;
+                                panel.ws_send_channel = None;
+                                panel.ws_pusher_socket_id = None;
+                                panel.add_ws_system_message(reason);
+                                cx.notify();
+                            }
                         }
-                        WsEvent::Message { text, is_binary } => {
-                            panel.add_ws_message(false, text, is_binary);
-                            cx.notify();
-                        }
-                        WsEvent::System(msg) => {
-                            panel.add_ws_system_message(msg);
-                            cx.notify();
-                        }
-                        WsEvent::Closed(reason) => {
-                            panel.ws_status = WsStatus::Disconnected;
-                            panel.ws_send_channel = None;
-                            panel.add_ws_system_message(reason);
-                            cx.notify();
-                        }
-                    }
-                }).log_err();
+                    })
+                    .log_err();
             }
         });
 
@@ -26781,7 +27584,9 @@ fn pretty_body(body: &str, content_type: Option<&str>) -> String {
     body.to_string()
 }
 
-const HTTP_METHODS: [&str; 8] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
+const HTTP_METHODS: [&str; 9] = [
+    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS", "WSS",
+];
 
 fn select_tab_cyclically(
     window: &mut Window,
@@ -28877,6 +29682,7 @@ mod tests {
             follow_redirects: true,
             timeout_secs: 12,
             verify_tls: false,
+            pusher: PusherConfig::default(),
         };
         file.requests.insert(
             http_settings_key("requests.http", "Create"),
