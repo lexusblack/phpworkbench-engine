@@ -119,7 +119,24 @@ pub fn init(cx: &mut App) {
         git_log_panel::GitLogPanel::register(workspace);
         workspace.register_action(
             |workspace, _: &push_dialog::OpenPushDialog, window, cx| {
-                let repository = workspace.project().read(cx).active_repository(cx);
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .or_else(|| {
+                        workspace
+                            .panel::<GitPanel>(cx)
+                            .and_then(|p| p.read(cx).active_repository.clone())
+                    })
+                    .or_else(|| {
+                        workspace
+                            .project()
+                            .read(cx)
+                            .repositories(cx)
+                            .values()
+                            .next()
+                            .cloned()
+                    });
                 push_dialog::PushDialog::open(workspace.weak_handle(), repository, window, cx);
             },
         );

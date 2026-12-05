@@ -4244,6 +4244,9 @@ impl GitPanel {
                             this.original_commit_message = None;
                             this.serialize(cx);
                         }
+                        if let Some(repo) = this.active_repository.clone() {
+                            repo.update(cx, |repo, cx| repo.refresh(cx));
+                        }
                         if and_push {
                             window.dispatch_action(Box::new(crate::push_dialog::OpenPushDialog), cx);
                         }
@@ -5024,8 +5027,28 @@ impl GitPanel {
         let Some(repo) = self.active_repository.clone() else {
             return;
         };
-        let Some(branch) = repo.read(cx).branch.clone() else {
-            return;
+        let (local_branch_name, remote_branch_name, has_tracked_upstream) = {
+            let repo_ref = repo.read(cx);
+            if let Some(branch) = repo_ref.branch.as_ref() {
+                let tracked = matches!(
+                    branch.upstream.as_ref().map(|u| &u.tracking),
+                    Some(UpstreamTracking::Tracked(_))
+                );
+                let remote_branch = branch
+                    .upstream
+                    .as_ref()
+                    .filter(|u| matches!(u.tracking, UpstreamTracking::Tracked(_)))
+                    .and_then(|u| u.branch_name())
+                    .unwrap_or_else(|| branch.name())
+                    .to_owned();
+                (branch.name().to_owned(), remote_branch, tracked)
+            } else if let Some(head_branch) =
+                crate::push_dialog::read_head_branch_from_git_dir(&repo_ref.work_directory_abs_path)
+            {
+                (head_branch.clone(), head_branch, false)
+            } else {
+                return;
+            }
         };
         if !self.start_remote_operation(RemoteOperationKind::Push, cx) {
             return;
@@ -5035,15 +5058,10 @@ impl GitPanel {
 
         let options = if force_push {
             Some(PushOptions::Force)
+        } else if !has_tracked_upstream {
+            Some(PushOptions::SetUpstream)
         } else {
-            match branch.upstream {
-                Some(Upstream {
-                    tracking: UpstreamTracking::Gone,
-                    ..
-                })
-                | None => Some(PushOptions::SetUpstream),
-                _ => None,
-            }
+            None
         };
         let remote = self.get_remote(select_remote, true, window, cx);
 
@@ -5055,12 +5073,13 @@ impl GitPanel {
             let remote = match remote.await {
                 Ok(Some(remote)) => remote,
                 Ok(None) => {
-                    this.update(cx, |this, cx| {
-                        this.show_error_toast(
-                            "push",
-                            anyhow::anyhow!("No remote available to push to. Add a remote to be able to publish changes."),
+                    this.update_in(cx, |this, window, cx| {
+                        crate::push_dialog::PushDialog::open(
+                            this.workspace.clone(),
+                            Some(repo.clone()),
+                            window,
                             cx,
-                        )
+                        );
                     })
                     .ok();
                     return Ok(());
@@ -5079,15 +5098,8 @@ impl GitPanel {
 
             let push = repo.update(cx, |repo, cx| {
                 repo.push(
-                    branch.name().to_owned().into(),
-                    branch
-                        .upstream
-                        .as_ref()
-                        .filter(|u| matches!(u.tracking, UpstreamTracking::Tracked(_)))
-                        .and_then(|u| u.branch_name())
-                        .unwrap_or_else(|| branch.name())
-                        .to_owned()
-                        .into(),
+                    local_branch_name.clone().into(),
+                    remote_branch_name.into(),
                     remote.name.clone(),
                     options,
                     askpass_delegate,
@@ -5097,7 +5109,7 @@ impl GitPanel {
 
             let remote_output = push.await?;
 
-            let action = RemoteAction::Push(branch.name().to_owned().into(), remote);
+            let action = RemoteAction::Push(local_branch_name.into(), remote);
             this.update(cx, |this, cx| match remote_output {
                 Ok(remote_message) => this.show_remote_output(action, remote_message, cx),
                 Err(e) => {
