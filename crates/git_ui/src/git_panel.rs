@@ -4999,12 +4999,33 @@ impl GitPanel {
 
             let remote_message = pull.await?;
 
+            let remote_name_for_dialog = remote.name.to_string();
             let action = RemoteAction::Pull(remote);
-            this.update(cx, |this, cx| match remote_message {
+            this.update_in(cx, |this, window, cx| match remote_message {
                 Ok(remote_message) => this.show_remote_output(action, remote_message, cx),
                 Err(e) => {
-                    log::error!("Error while pulling {:?}", e);
-                    this.show_error_toast(action.name(), e, cx)
+                    let err_text = format!("{e:#}");
+                    let kind = crate::update_project_dialog::detect_pull_error_kind(&err_text);
+                    if crate::update_project_dialog::is_divergent_branches_error(&err_text)
+                        || matches!(
+                            kind,
+                            crate::update_project_dialog::PullErrorKind::Conflicts
+                                | crate::update_project_dialog::PullErrorKind::DirtyWorkingTree
+                                | crate::update_project_dialog::PullErrorKind::UnrelatedHistories
+                        )
+                    {
+                        crate::update_project_dialog::UpdateProjectDialog::open_for_divergent(
+                            this.workspace.clone(),
+                            Some(repo.clone()),
+                            Some(remote_name_for_dialog),
+                            Some(err_text),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        log::error!("Error while pulling {:?}", e);
+                        this.show_error_toast(action.name(), e, cx);
+                    }
                 }
             })
             .ok();

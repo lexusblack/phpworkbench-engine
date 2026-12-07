@@ -56,6 +56,7 @@ pub mod phpstorm;
 pub mod phpstorm_branch_popup;
 pub mod project_diff;
 pub mod push_dialog;
+pub mod update_project_dialog;
 pub mod manage_remotes_dialog;
 pub mod conflicts_dialog;
 pub(crate) mod remote_output;
@@ -138,6 +139,34 @@ pub fn init(cx: &mut App) {
                             .cloned()
                     });
                 push_dialog::PushDialog::open(workspace.weak_handle(), repository, window, cx);
+            },
+        );
+        workspace.register_action(
+            |workspace, _: &update_project_dialog::OpenUpdateProjectDialog, window, cx| {
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .or_else(|| {
+                        workspace
+                            .panel::<GitPanel>(cx)
+                            .and_then(|p| p.read(cx).active_repository.clone())
+                    })
+                    .or_else(|| {
+                        workspace
+                            .project()
+                            .read(cx)
+                            .repositories(cx)
+                            .values()
+                            .next()
+                            .cloned()
+                    });
+                update_project_dialog::UpdateProjectDialog::open(
+                    workspace.weak_handle(),
+                    repository,
+                    window,
+                    cx,
+                );
             },
         );
         workspace.register_action(

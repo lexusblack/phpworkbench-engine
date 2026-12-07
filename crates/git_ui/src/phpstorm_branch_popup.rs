@@ -863,7 +863,12 @@ impl PhpStormBranchPopup {
     ) {
         match kind {
             QuickActionKind::UpdateProject => {
-                window.dispatch_action(Box::new(git::Pull), cx);
+                crate::update_project_dialog::UpdateProjectDialog::open(
+                    self.workspace.clone(),
+                    self.repository.clone(),
+                    window,
+                    cx,
+                );
                 cx.emit(DismissEvent);
             }
             QuickActionKind::Commit => {

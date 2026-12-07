@@ -529,7 +529,10 @@ impl BranchList {
             "⌘T",
             cx,
             |_this, window, cx| {
-                window.dispatch_action(git::Pull.boxed_clone(), cx);
+                window.dispatch_action(
+                    crate::update_project_dialog::OpenUpdateProjectDialog.boxed_clone(),
+                    cx,
+                );
                 cx.emit(DismissEvent);
             },
         );

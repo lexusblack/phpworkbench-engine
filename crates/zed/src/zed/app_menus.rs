@@ -5,7 +5,10 @@ use call_hierarchy;
 use editor::actions as editor_actions;
 use encoding_selector;
 use git;
-use git_ui::{git_panel as git_ui_panel, git_picker, manage_remotes_dialog, push_dialog, stash_picker};
+use git_ui::{
+    git_panel as git_ui_panel, git_picker, manage_remotes_dialog, push_dialog, stash_picker,
+    update_project_dialog,
+};
 use gpui::{App, Global, Menu, MenuItem, OsAction};
 use language_selector;
 use line_ending_selector;
@@ -1162,7 +1165,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 items: vec![
                     MenuItem::action("Commit…", git_panel::ToggleFocus),
                     MenuItem::action("Push…", push_dialog::OpenPushDialog),
-                    MenuItem::action("Update Project…", git_ui_panel::OpenMenu),
+                    MenuItem::action("Update Project…", update_project_dialog::OpenUpdateProjectDialog),
                     MenuItem::action("Pull…", git::Pull),
                     MenuItem::action("Fetch", git::Fetch),
                     MenuItem::separator(),
