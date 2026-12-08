@@ -7,8 +7,8 @@ use gpui::{
 use notifications::status_toast::StatusToast;
 use project::git_store::Repository;
 use ui::{
-    Banner, Button, ButtonStyle, Color, Headline, HeadlineSize, Icon, IconName, IconSize, Label,
-    LabelSize, Severity, TintColor, Tooltip, prelude::*,
+    Banner, Button, ButtonStyle, Checkbox, Color, Headline, HeadlineSize, Icon, IconName, IconSize,
+    Label, LabelSize, Severity, TintColor, ToggleState, Tooltip, prelude::*,
 };
 use workspace::{ModalView, Workspace};
 
@@ -224,6 +224,7 @@ pub struct UpdateProjectDialog {
     divergent_notice: Option<SharedString>,
     strategy: PullStrategy,
     save_scope: SaveConfigScope,
+    auto_stash: bool,
     running: bool,
     error_message: Option<SharedString>,
     error_kind: PullErrorKind,
@@ -415,6 +416,7 @@ impl UpdateProjectDialog {
             divergent_notice,
             strategy: PullStrategy::Merge,
             save_scope: default_scope,
+            auto_stash: true,
             running: false,
             error_message: if show_initial_error {
                 divergent_error.map(SharedString::from)
@@ -424,6 +426,61 @@ impl UpdateProjectDialog {
             error_kind: initial_error_kind,
             _init_task: init_task,
         }
+    }
+
+    fn discard_local_and_pull(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Discard uncommitted local changes and pull?",
+            Some("This permanently resets tracked modified files (git checkout -- .) before pulling."),
+            &["Discard & Pull", "Cancel"],
+            cx,
+        );
+        let work_dir = self.work_dir.clone();
+        let repo = self.repository.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if prompt.await.ok() != Some(0) {
+                return;
+            }
+            let reset_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = std::process::Command::new("git")
+                        .current_dir(&work_dir)
+                        .args(["checkout", "--", "."])
+                        .output()
+                        .map_err(|e| format!("Failed to discard local changes: {e}"))?;
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        Err(if err.is_empty() {
+                            "Failed to discard local changes.".to_string()
+                        } else {
+                            err
+                        })
+                    }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                repo.update(cx, |repo, cx| repo.refresh(cx));
+                match reset_res {
+                    Ok(()) => {
+                        this.execute_pull(false, false, window, cx);
+                    }
+                    Err(err) => {
+                        this.error_kind = PullErrorKind::Other;
+                        this.error_message = Some(err.into());
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn execute_pull(
@@ -450,8 +507,13 @@ impl UpdateProjectDialog {
         let repo = self.repository.clone();
         let workspace = self.workspace.clone();
 
+        enum PullOutcome {
+            Clean(String),
+            Conflicts { message: String },
+        }
+
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
+            let result: Result<PullOutcome, String> = cx
                 .background_executor()
                 .spawn(async move {
                     apply_pull_config(&work_dir, strategy, save_scope)?;
@@ -509,22 +571,24 @@ impl UpdateProjectDialog {
                                 .output();
                             if let Ok(pop_out) = pop {
                                 if !pop_out.status.success() {
-                                    let err = String::from_utf8_lossy(&pop_out.stderr).trim().to_string();
+                                    let stderr = String::from_utf8_lossy(&pop_out.stderr).trim().to_string();
+                                    let stdout = String::from_utf8_lossy(&pop_out.stdout).trim().to_string();
+                                    let combined = format!("{stdout}\n{stderr}");
+                                    if detect_pull_error_kind(&combined) == PullErrorKind::Conflicts {
+                                        return Ok(PullOutcome::Conflicts {
+                                            message: "Pull succeeded — resolve conflicts from restored local changes.".to_string(),
+                                        });
+                                    }
                                     return Err(format!(
-                                        "Pull succeeded, but restoring stashed changes hit conflicts: {err}"
+                                        "Pull succeeded, but restoring stashed changes failed: {}",
+                                        combined.trim()
                                     ));
                                 }
                             }
                         }
                         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        Ok(stdout)
+                        Ok(PullOutcome::Clean(stdout))
                     } else {
-                        if stashed {
-                            let _ = std::process::Command::new("git")
-                                .current_dir(&work_dir)
-                                .args(["stash", "pop"])
-                                .output();
-                        }
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                         let combined = match (stderr.is_empty(), stdout.is_empty()) {
@@ -533,16 +597,32 @@ impl UpdateProjectDialog {
                             (true, false) => stdout,
                             (true, true) => "git pull failed.".to_string(),
                         };
+                        if detect_pull_error_kind(&combined) == PullErrorKind::Conflicts {
+                            let msg = if stashed {
+                                "Merge conflicts detected (your uncommitted edits remain safely in git stash)."
+                            } else {
+                                "Merge conflicts detected — resolve conflicted files below."
+                            };
+                            return Ok(PullOutcome::Conflicts {
+                                message: msg.to_string(),
+                            });
+                        }
+                        if stashed {
+                            let _ = std::process::Command::new("git")
+                                .current_dir(&work_dir)
+                                .args(["stash", "pop"])
+                                .output();
+                        }
                         Err(combined)
                     }
                 })
                 .await;
 
-            this.update_in(cx, |this, _window, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.running = false;
                 repo.update(cx, |repo, cx| repo.refresh(cx));
                 match result {
-                    Ok(summary) => {
+                    Ok(PullOutcome::Clean(summary)) => {
                         let msg = if summary.contains("Already up to date") {
                             format!("{} is already up to date", this.branch_name)
                         } else {
@@ -571,6 +651,29 @@ impl UpdateProjectDialog {
                             })
                             .ok();
                         cx.emit(DismissEvent);
+                    }
+                    Ok(PullOutcome::Conflicts { message }) => {
+                        let work_dir = this.work_dir.clone();
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                let toast = StatusToast::new(message, cx, |toast, _| {
+                                    toast.icon(
+                                        Icon::new(IconName::Warning)
+                                            .size(IconSize::Small)
+                                            .color(Color::Warning),
+                                    )
+                                });
+                                workspace.toggle_status_toast(toast, cx);
+                            })
+                            .ok();
+                        cx.emit(DismissEvent);
+                        crate::conflicts_dialog::ConflictsDialog::open(
+                            workspace,
+                            Some(repo),
+                            Some(work_dir),
+                            window,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.error_kind = detect_pull_error_kind(&err);
@@ -658,7 +761,8 @@ impl UpdateProjectDialog {
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        self.execute_pull(false, false, window, cx);
+        let auto_stash = self.auto_stash || self.error_kind == PullErrorKind::DirtyWorkingTree;
+        self.execute_pull(false, auto_stash, window, cx);
     }
 
     fn render_strategy_option(
@@ -780,10 +884,13 @@ impl Render for UpdateProjectDialog {
                                     .color(Color::Accent),
                             )
                             .child(
-                                Headline::new(if self.divergent_notice.is_some() {
-                                    "Reconcile Divergent Branches"
-                                } else {
-                                    "Update Project"
+                                Headline::new(match (self.divergent_notice.is_some(), self.error_kind) {
+                                    (true, PullErrorKind::DirtyWorkingTree) => {
+                                        "Smart Update — Local Changes"
+                                    }
+                                    (true, PullErrorKind::Conflicts) => "Resolve Pull Conflicts",
+                                    (true, _) => "Reconcile Divergent Branches",
+                                    (false, _) => "Update Project",
                                 })
                                 .size(HeadlineSize::Small),
                             ),
@@ -815,6 +922,39 @@ impl Render for UpdateProjectDialog {
                     .child(self.render_strategy_option(PullStrategy::Merge, cx))
                     .child(self.render_strategy_option(PullStrategy::Rebase, cx))
                     .child(self.render_strategy_option(PullStrategy::FastForwardOnly, cx))
+                    .child(
+                        h_flex()
+                            .id("update-auto-stash-row")
+                            .pt_1()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.auto_stash = !this.auto_stash;
+                                cx.notify();
+                            }))
+                            .child(
+                                Checkbox::new(
+                                    "update-auto-stash-cb",
+                                    if self.auto_stash {
+                                        ToggleState::Selected
+                                    } else {
+                                        ToggleState::Unselected
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.auto_stash = !this.auto_stash;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Label::new(
+                                    "Smart Update: auto-stash uncommitted changes, pull, then restore (opens Conflicts dialog if needed)",
+                                )
+                                .size(LabelSize::XSmall)
+                                .color(Color::Default),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .pt_1()
@@ -940,18 +1080,40 @@ impl Render for UpdateProjectDialog {
                         })
                         .when(kind == PullErrorKind::DirtyWorkingTree, |this| {
                             this.child(
-                                h_flex().gap_2().items_center().child(
-                                    Button::new("update-stash-pull-pop", "Stash, Pull & Pop")
-                                        .style(ButtonStyle::Filled)
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new(
+                                            "update-stash-pull-pop",
+                                            "Smart Update (Stash, Pull & Pop)",
+                                        )
+                                        .style(ButtonStyle::Tinted(TintColor::Accent))
                                         .size(ButtonSize::Compact)
                                         .disabled(running)
                                         .tooltip(Tooltip::text(
-                                            "Automatically stash uncommitted changes, pull, then restore stash",
+                                            "Stash uncommitted changes, pull incoming commits, then restore stash (opens Conflicts dialog on conflicts)",
                                         ))
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            this.auto_stash = true;
                                             this.execute_pull(false, true, window, cx);
                                         })),
-                                ),
+                                    )
+                                    .child(
+                                        Button::new(
+                                            "update-discard-and-pull",
+                                            "Discard Local Changes & Pull",
+                                        )
+                                        .style(ButtonStyle::Tinted(TintColor::Error))
+                                        .size(ButtonSize::Compact)
+                                        .disabled(running)
+                                        .tooltip(Tooltip::text(
+                                            "Discard uncommitted local modifications (git checkout -- .) and pull remote version",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.discard_local_and_pull(window, cx);
+                                        })),
+                                    ),
                             )
                         }),
                 )
@@ -974,13 +1136,18 @@ impl Render for UpdateProjectDialog {
                     .child(
                         Button::new(
                             "update-project-confirm",
-                            format!("Update ({})", self.strategy.label()),
+                            if self.auto_stash {
+                                format!("Smart Update ({})", self.strategy.label())
+                            } else {
+                                format!("Update ({})", self.strategy.label())
+                            },
                         )
-                        .style(ButtonStyle::Filled)
+                        .style(ButtonStyle::Tinted(TintColor::Accent))
                         .loading(running)
                         .disabled(running)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.execute_pull(false, false, window, cx);
+                            let auto_stash = this.auto_stash;
+                            this.execute_pull(false, auto_stash, window, cx);
                         })),
                     ),
             )

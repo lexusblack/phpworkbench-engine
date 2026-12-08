@@ -736,12 +736,29 @@ impl PushDialog {
                     }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        let msg = if err.is_empty() {
-                            String::from_utf8_lossy(&out.stdout).trim().to_string()
-                        } else {
+                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let combined = if err.is_empty() {
+                            stdout
+                        } else if stdout.is_empty() {
                             err
+                        } else {
+                            format!("{stdout}\n{err}")
                         };
-                        this.state.fail(format!("Update (Merge) failed: {msg}"));
+                        let kind = crate::update_project_dialog::detect_pull_error_kind(&combined);
+                        if kind == crate::update_project_dialog::PullErrorKind::Conflicts {
+                            let work_dir = repo.read(cx).work_directory_abs_path.to_path_buf();
+                            repo.update(cx, |repo, cx| repo.refresh(cx));
+                            cx.emit(DismissEvent);
+                            crate::conflicts_dialog::ConflictsDialog::open(
+                                this.workspace.clone(),
+                                Some(repo.clone()),
+                                Some(work_dir),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.state.fail(format!("Update (Merge) failed: {combined}"));
+                        }
                     }
                     Err(e) => {
                         this.state.fail(format!("Update failed: {e}"));
@@ -785,12 +802,29 @@ impl PushDialog {
                     }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        let msg = if err.is_empty() {
-                            String::from_utf8_lossy(&out.stdout).trim().to_string()
-                        } else {
+                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let combined = if err.is_empty() {
+                            stdout
+                        } else if stdout.is_empty() {
                             err
+                        } else {
+                            format!("{stdout}\n{err}")
                         };
-                        this.state.fail(format!("Update (Rebase) failed: {msg}"));
+                        let kind = crate::update_project_dialog::detect_pull_error_kind(&combined);
+                        if kind == crate::update_project_dialog::PullErrorKind::Conflicts {
+                            let work_dir = repo.read(cx).work_directory_abs_path.to_path_buf();
+                            repo.update(cx, |repo, cx| repo.refresh(cx));
+                            cx.emit(DismissEvent);
+                            crate::conflicts_dialog::ConflictsDialog::open(
+                                this.workspace.clone(),
+                                Some(repo.clone()),
+                                Some(work_dir),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.state.fail(format!("Update (Rebase) failed: {combined}"));
+                        }
                     }
                     Err(e) => {
                         this.state.fail(format!("Update failed: {e}"));
