@@ -55,6 +55,7 @@ mod remote_view;
 pub mod remote_file_banner;
 mod idea_importer;
 mod pusher;
+mod remote_modals;
 
 pub use remote_file_banner::RemoteFileBanner;
 use http_client_view::HttpClientView;
@@ -65,6 +66,10 @@ use pusher::{
     PUSHER_PONG_FRAME, PusherConfig, build_client_event_frame,
     build_pusher_http_trigger_request, build_pusher_ws_url, build_subscribe_frame,
     build_unsubscribe_frame, extract_pusher_socket_id, is_pusher_ping, merge_pusher_env,
+};
+use remote_modals::{
+    RemoteChmodModal, RemoteRenameModal, compute_paste_destination, format_remote_absolute_path,
+    resolve_local_counterpart_path,
 };
 
 pub fn resolve_helper_tool(name: &str) -> PathBuf {
@@ -13567,7 +13572,7 @@ pub struct PhpPanel {
     server_menu_open: bool,
     db_context_menu: Option<DbContextMenu>,
     remote_context_menu: Option<RemoteContextMenu>,
-    remote_clipboard: Option<(String, String, bool)>,
+    remote_clipboard: Option<(String, String, bool, bool)>,
     saved_message: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -14773,6 +14778,7 @@ impl PhpPanel {
 
         let server_name = name.clone();
         let subpath = path.clone();
+        let root_for_refresh = root.clone();
         let task = cx.background_spawn(async move {
             let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
             cmd.arg("sync")
@@ -14809,10 +14815,22 @@ impl PhpPanel {
             this.update(cx, |this, cx| {
                 let status = match result {
                     Ok(()) => {
-                        set_deploy_transfer_finished(true, format!("Synced with {server_name}"), cx);
+                        let ok_msg = match &path {
+                            Some(p) if !p.is_empty() && p != "." => {
+                                format!("Synced {p} with {server_name}")
+                            }
+                            _ => format!("Synced with {server_name}"),
+                        };
+                        this.saved_message = Some(ok_msg.clone());
+                        set_deploy_transfer_finished(true, ok_msg, cx);
+                        if let Some(p) = &path {
+                            let refresh_dir = remote_parent_path(p);
+                            this.load_remote_dir(server_name.clone(), refresh_dir, root_for_refresh.clone(), cx);
+                        }
                         SyncStatus::Ok
                     }
                     Err(message) => {
+                        this.saved_message = Some(format!("sync failed: {message}"));
                         set_deploy_transfer_finished(false, format!("Sync failed: {message}"), cx);
                         SyncStatus::Failed(message)
                     }
@@ -16310,6 +16328,18 @@ impl PhpPanel {
         let s_name = server_name.clone();
         let r_opt = root.clone();
         let panel_weak = cx.entity().downgrade();
+        let server_meta = self.remote_servers.iter().find(|s| s.name == server_name).cloned();
+        let abs_remote_path = format_remote_absolute_path(
+            server_meta.as_ref().and_then(|s| s.remote_root.as_deref()),
+            &path,
+        );
+        let proto_label = server_meta
+            .as_ref()
+            .and_then(|s| s.protocol.as_deref())
+            .filter(|p| !p.is_empty())
+            .unwrap_or("sftp")
+            .to_string();
+        let has_clipboard = self.remote_clipboard.is_some();
 
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
             // 1. Upload Here
@@ -16359,10 +16389,10 @@ impl PhpPanel {
                 menu = menu.item(
                     ContextMenuEntry::new("Change Permissions...")
                         .icon(IconName::Lock)
-                        .handler(move |_window, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.change_remote_permissions(s.clone(), p.clone(), is_dir, r.clone(), cx);
+                                    panel.change_remote_permissions(s.clone(), p.clone(), is_dir, r.clone(), window, cx);
                                 });
                             }
                         }),
@@ -16378,10 +16408,10 @@ impl PhpPanel {
                 menu = menu.item(
                     ContextMenuEntry::new("Rename...")
                         .icon(IconName::Pencil)
-                        .handler(move |_window, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.prompt_rename_remote(s.clone(), p.clone(), r.clone(), cx);
+                                    panel.prompt_rename_remote(s.clone(), p.clone(), r.clone(), window, cx);
                                 });
                             }
                         }),
@@ -16397,10 +16427,10 @@ impl PhpPanel {
                 menu = menu.item(
                     ContextMenuEntry::new("Delete...")
                         .icon(IconName::Trash)
-                        .handler(move |_window, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.delete_remote_path(s.clone(), p.clone(), is_dir, r.clone(), cx);
+                                    panel.delete_remote_path(s.clone(), p.clone(), is_dir, r.clone(), window, cx);
                                 });
                             }
                         }),
@@ -16413,17 +16443,19 @@ impl PhpPanel {
             {
                 let s = s_name.clone();
                 let p = path.clone();
+                let proto = proto_label.clone();
+                let abs = abs_remote_path.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Cut")
                         .icon(IconName::Scissors)
                         .handler(move |_window, cx| {
-                            let sftp_uri = format!("sftp://{s}/{p}");
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(sftp_uri));
+                            let uri = format!("{proto}://{s}{abs}");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(uri));
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.remote_clipboard = Some((s.clone(), p.clone(), true));
-                                    panel.saved_message = Some(format!("cut: {p}"));
+                                    panel.remote_clipboard = Some((s.clone(), p.clone(), is_dir, true));
+                                    panel.saved_message = Some(format!("cut: {p} (choose destination and click Paste)"));
                                     cx.notify();
                                 });
                             }
@@ -16435,17 +16467,19 @@ impl PhpPanel {
             {
                 let s = s_name.clone();
                 let p = path.clone();
+                let proto = proto_label.clone();
+                let abs = abs_remote_path.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Copy")
                         .icon(IconName::Copy)
                         .handler(move |_window, cx| {
-                            let sftp_uri = format!("sftp://{s}/{p}");
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(sftp_uri));
+                            let uri = format!("{proto}://{s}{abs}");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(uri));
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.remote_clipboard = Some((s.clone(), p.clone(), false));
-                                    panel.saved_message = Some(format!("copied: {p}"));
+                                    panel.remote_clipboard = Some((s.clone(), p.clone(), is_dir, false));
+                                    panel.saved_message = Some(format!("copied: {p} (choose destination and click Paste)"));
                                     cx.notify();
                                 });
                             }
@@ -16462,6 +16496,7 @@ impl PhpPanel {
                 menu = menu.item(
                     ContextMenuEntry::new("Paste")
                         .icon(IconName::BookCopy)
+                        .disabled(!has_clipboard)
                         .handler(move |_window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
@@ -16483,6 +16518,7 @@ impl PhpPanel {
                 menu = menu.item(
                     ContextMenuEntry::new("Edit Local File")
                         .icon(IconName::FileCode)
+                        .disabled(is_dir)
                         .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
@@ -16560,18 +16596,16 @@ impl PhpPanel {
 
             // 13. Copy Absolute Path
             {
-                let s = s_name.clone();
-                let p = path.clone();
+                let abs = abs_remote_path.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Copy Absolute Path")
                         .icon(IconName::Copy)
                         .handler(move |_window, cx| {
-                            let abs_remote = format!("sftp://{s}/{p}");
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(abs_remote.clone()));
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(abs.clone()));
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("copied path: {abs_remote}"));
+                                    panel.saved_message = Some(format!("copied path: {abs}"));
                                     cx.notify();
                                 });
                             }
@@ -16626,7 +16660,14 @@ impl PhpPanel {
         root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = root else { return; };
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else { return; };
+        let server_meta = self.remote_servers.iter().find(|s| s.name == server);
+        let (_, local_candidate) = resolve_local_counterpart_path(
+            &root,
+            server_meta.and_then(|s| s.local_root.as_deref()),
+            server_meta.and_then(|s| s.remote_root.as_deref()),
+            &remote_path,
+        );
         let msg = format!("uploading to {server}:{remote_path}…");
         set_deploy_transfer_started(msg.clone(), cx);
         self.saved_message = Some(msg);
@@ -16645,7 +16686,6 @@ impl PhpPanel {
                 .arg("--path")
                 .arg(&r_path);
 
-            let local_candidate = root_clone.join(r_path.trim_start_matches('/'));
             if local_candidate.exists() {
                 cmd.arg("--from").arg(&local_candidate);
             }
@@ -16700,7 +16740,14 @@ impl PhpPanel {
         root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = root else { return; };
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else { return; };
+        let server_meta = self.remote_servers.iter().find(|s| s.name == server);
+        let (_, local_dest) = resolve_local_counterpart_path(
+            &root,
+            server_meta.and_then(|s| s.local_root.as_deref()),
+            server_meta.and_then(|s| s.remote_root.as_deref()),
+            &remote_path,
+        );
         let msg = format!("downloading {remote_path} from {server}…");
         set_deploy_transfer_started(msg.clone(), cx);
         self.saved_message = Some(msg);
@@ -16709,7 +16756,6 @@ impl PhpPanel {
         let s_clone = server.clone();
         let r_path = remote_path.clone();
         let root_clone = root.clone();
-        let local_dest = root.join(remote_path.trim_start_matches('/'));
 
         let task: Task<Result<String, String>> = cx.background_spawn(async move {
             if is_dir {
@@ -16769,59 +16815,25 @@ impl PhpPanel {
         server_name: String,
         remote_path: String,
         is_dir: bool,
-        _root: Option<PathBuf>,
+        root: Option<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let server = self.remote_servers.iter().find(|s| s.name == server_name).cloned();
-        let mode = if is_dir { "755" } else { "644" };
-        self.saved_message = Some(format!("setting permissions {mode} on {remote_path}…"));
-        cx.notify();
-
-        let r_path = remote_path.clone();
-        let r_server = server.clone();
-
-        let task: Task<Result<String, String>> = cx.background_spawn(async move {
-            if let Some(s) = r_server {
-                let host = s.host.unwrap_or_else(|| "localhost".to_string());
-                let user = s.user.unwrap_or_else(|| "root".to_string());
-                let port = s.port.unwrap_or_else(|| "22".to_string());
-                let full_path = if let Some(r) = s.remote_root {
-                    if r_path.starts_with('/') { r_path.clone() } else { format!("{}/{}", r.trim_end_matches('/'), r_path) }
-                } else {
-                    r_path.clone()
-                };
-
-                let mut cmd = std::process::Command::new("ssh");
-                cmd.arg("-p").arg(&port)
-                    .arg(format!("{user}@{host}"))
-                    .arg(format!("chmod {mode} \"{full_path}\""));
-
-                if let Some(cfg) = &s.ssh_config {
-                    cmd.arg("-F").arg(cfg);
-                }
-
-                let output = cmd.output().map_err(|e| e.to_string())?;
-                if output.status.success() {
-                    Ok(format!("permissions {mode} set for {r_path}"))
-                } else {
-                    let err = String::from_utf8_lossy(&output.stderr);
-                    Err(err.trim().to_string())
-                }
-            } else {
-                Err("server configuration not found".to_string())
-            }
-        });
-
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            this.update(cx, |this, cx| {
-                match res {
-                    Ok(msg) => this.saved_message = Some(msg),
-                    Err(err) => this.saved_message = Some(format!("chmod failed: {err}")),
-                }
-                cx.notify();
-            }).log_err();
-        }).detach();
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            self.saved_message = Some("chmod failed: project root not found".to_string());
+            cx.notify();
+            return;
+        };
+        RemoteChmodModal::open(
+            self.workspace.clone(),
+            cx.entity().downgrade(),
+            server_name,
+            remote_path,
+            is_dir,
+            root,
+            window,
+            cx,
+        );
     }
 
     fn delete_remote_path(
@@ -16830,9 +16842,43 @@ impl PhpPanel {
         remote_path: String,
         is_dir: bool,
         root: Option<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = root else { return; };
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            return;
+        };
+        let kind_label = if is_dir { "folder" } else { "file" };
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            &format!("Delete remote {kind_label} \"{remote_path}\" from \"{server}\"?"),
+            Some("This permanently removes the entry from the remote server."),
+            &["Delete", "Cancel"],
+            cx,
+        );
+
+        let panel_weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if prompt.await.ok() != Some(0) {
+                return;
+            }
+            panel_weak
+                .update(cx, |this, cx| {
+                    this.execute_delete_remote_path(server, remote_path, is_dir, root, cx);
+                })
+                .log_err();
+        })
+        .detach();
+    }
+
+    fn execute_delete_remote_path(
+        &mut self,
+        server: String,
+        remote_path: String,
+        is_dir: bool,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
         let msg = format!("deleting {remote_path} from {server}…");
         set_deploy_transfer_started(msg.clone(), cx);
         self.saved_message = Some(msg);
@@ -16867,7 +16913,7 @@ impl PhpPanel {
                     .chain(stdout.lines())
                     .find(|line| !line.trim().is_empty())
                     .map(|line| line.trim().to_string())
-                    .unwrap_or_else(|| "upload failed".to_string());
+                    .unwrap_or_else(|| "delete failed".to_string());
                 Err(message)
             }
         });
@@ -16888,8 +16934,10 @@ impl PhpPanel {
                 let parent = remote_parent_path(&remote_path);
                 this.load_remote_dir(server.clone(), parent, root.clone(), cx);
                 cx.notify();
-            }).log_err();
-        }).detach();
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn paste_remote_clipboard(
@@ -16900,7 +16948,7 @@ impl PhpPanel {
         root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some((src_server, src_path, is_cut)) = self.remote_clipboard.clone() else {
+        let Some((src_server, src_path, src_is_dir, is_cut)) = self.remote_clipboard.clone() else {
             self.saved_message = Some("nothing on remote clipboard".to_string());
             cx.notify();
             return;
@@ -16912,71 +16960,97 @@ impl PhpPanel {
             return;
         }
 
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            self.saved_message = Some("paste failed: project root not found".to_string());
+            cx.notify();
+            return;
+        };
+
         let dest_dir = if is_dir {
             target_path.clone()
         } else {
             remote_parent_path(&target_path)
         };
+        let dest_path = compute_paste_destination(&src_path, &dest_dir, is_cut);
+        if is_cut && dest_path == src_path.trim_matches('/') {
+            self.saved_message = Some("source and destination are identical".to_string());
+            cx.notify();
+            return;
+        }
 
-        self.saved_message = Some(format!("pasting {src_path} into {dest_dir}…"));
+        let op_verb = if is_cut { "moving" } else { "copying" };
+        let start_msg = format!("{op_verb} {src_path} → {dest_path} on {target_server}…");
+        set_deploy_transfer_started(start_msg.clone(), cx);
+        self.saved_message = Some(start_msg);
         cx.notify();
 
-        let server_cfg = self.remote_servers.iter().find(|s| s.name == target_server).cloned();
-        let d_dir = dest_dir.clone();
+        let s_clone = target_server.clone();
+        let src_clone = src_path.clone();
+        let dst_clone = dest_path.clone();
+        let root_clone = root.clone();
 
         let task: Task<Result<String, String>> = cx.background_spawn(async move {
-            if let Some(s) = server_cfg {
-                let host = s.host.unwrap_or_else(|| "localhost".to_string());
-                let user = s.user.unwrap_or_else(|| "root".to_string());
-                let port = s.port.unwrap_or_else(|| "22".to_string());
-                let remote_root = s.remote_root.unwrap_or_else(|| "/".to_string());
-
-                let full_src = if src_path.starts_with('/') { src_path.clone() } else { format!("{}/{}", remote_root.trim_end_matches('/'), src_path) };
-                let full_dest = if d_dir.starts_with('/') { d_dir.clone() } else { format!("{}/{}", remote_root.trim_end_matches('/'), d_dir) };
-
-                let cmd_str = if is_cut {
-                    format!("mv \"{full_src}\" \"{full_dest}/\"")
-                } else {
-                    format!("cp -r \"{full_src}\" \"{full_dest}/\"")
-                };
-
-                let mut cmd = std::process::Command::new("ssh");
-                cmd.arg("-p").arg(&port)
-                    .arg(format!("{user}@{host}"))
-                    .arg(cmd_str);
-
-                if let Some(cfg) = &s.ssh_config {
-                    cmd.arg("-F").arg(cfg);
-                }
-
-                let output = cmd.output().map_err(|e| e.to_string())?;
-                if output.status.success() {
-                    Ok(format!("pasted into {d_dir}"))
-                } else {
-                    let err = String::from_utf8_lossy(&output.stderr);
-                    Err(err.trim().to_string())
-                }
+            let mut cmd = std::process::Command::new(resolve_helper_tool("php-deploy"));
+            cmd.current_dir(&root_clone)
+                .arg(if is_cut { "rename" } else { "copy" })
+                .arg("--server")
+                .arg(&s_clone)
+                .arg("--path")
+                .arg(&src_clone)
+                .arg("--to")
+                .arg(&dst_clone);
+            if !is_cut && src_is_dir {
+                cmd.arg("--recursive");
+            }
+            let output = cmd.output().map_err(|e| e.to_string())?;
+            if output.status.success() {
+                Ok(format!(
+                    "{} {} → {}",
+                    if is_cut { "moved" } else { "copied" },
+                    src_clone,
+                    dst_clone
+                ))
             } else {
-                Err("server not found".to_string())
+                let err = String::from_utf8_lossy(&output.stderr);
+                let out = String::from_utf8_lossy(&output.stdout);
+                let msg = err
+                    .lines()
+                    .chain(out.lines())
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_else(|| "paste failed".to_string());
+                Err(msg)
             }
         });
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
             this.update(cx, |this, cx| {
-                if is_cut {
+                if is_cut && res.is_ok() {
                     this.remote_clipboard = None;
                 }
-                match res {
-                    Ok(msg) => this.saved_message = Some(msg),
-                    Err(err) => this.saved_message = Some(format!("paste failed: {err}")),
+                match &res {
+                    Ok(msg) => {
+                        this.saved_message = Some(msg.clone());
+                        set_deploy_transfer_finished(true, msg.clone(), cx);
+                    }
+                    Err(err) => {
+                        this.saved_message = Some(format!("paste failed: {err}"));
+                        set_deploy_transfer_finished(false, format!("Paste failed: {err}"), cx);
+                    }
                 }
-                if let Some(r) = root {
-                    this.load_remote_dir(target_server, dest_dir, r, cx);
+                this.load_remote_dir(target_server.clone(), dest_dir.clone(), root.clone(), cx);
+                if is_cut {
+                    let src_parent = remote_parent_path(&src_path);
+                    if src_parent != dest_dir {
+                        this.load_remote_dir(target_server, src_parent, root, cx);
+                    }
                 }
                 cx.notify();
-            }).log_err();
-        }).detach();
+            })
+            .log_err();
+        })
+        .detach();
     }
 
     fn open_local_counterpart(
@@ -16987,33 +17061,38 @@ impl PhpPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = root else { return; };
-        let server = self.remote_servers.iter().find(|s| s.name == server_name);
-        let rel = if let Some(s) = server {
-            if let Some(r_root) = &s.remote_root {
-                let trimmed_root = r_root.trim_matches('/');
-                let trimmed_path = remote_path.trim_matches('/');
-                if let Some(stripped) = trimmed_path.strip_prefix(trimmed_root) {
-                    stripped.trim_start_matches('/').to_string()
-                } else {
-                    trimmed_path.to_string()
-                }
-            } else {
-                remote_path.trim_matches('/').to_string()
-            }
-        } else {
-            remote_path.trim_matches('/').to_string()
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            return;
         };
+        let server = self.remote_servers.iter().find(|s| s.name == server_name);
+        let (rel, local_path) = resolve_local_counterpart_path(
+            &root,
+            server.and_then(|s| s.local_root.as_deref()),
+            server.and_then(|s| s.remote_root.as_deref()),
+            &remote_path,
+        );
 
-        let local_path = root.join(&rel);
         if local_path.exists() {
-            if let Some(workspace) = self.workspace.upgrade() {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.open_abs_path(local_path, OpenOptions::default(), window, cx).detach_and_log_err(cx);
-                });
-            }
+            let workspace = self.workspace.clone();
+            let window_handle = window.window_handle();
+            cx.defer(move |cx| {
+                window_handle
+                    .update(cx, |_, window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                workspace
+                                    .open_abs_path(local_path, OpenOptions::default(), window, cx)
+                                    .detach_and_log_err(cx);
+                            })
+                            .ok();
+                    })
+                    .ok();
+            });
         } else {
-            self.saved_message = Some(format!("local file '{}' not found; download first", rel));
+            self.saved_message = Some(format!(
+                "local file '{}' not found; download first",
+                rel
+            ));
             cx.notify();
         }
     }
@@ -17026,67 +17105,51 @@ impl PhpPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = root else { return; };
-        let pristine_path = remote_file_banner::remote_pristine_root()
-            .join(&server_name)
-            .join(remote_path.trim_start_matches('/'));
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            return;
+        };
+        let server = self.remote_servers.iter().find(|s| s.name == server_name);
+        let (rel, local_path) = resolve_local_counterpart_path(
+            &root,
+            server.and_then(|s| s.local_root.as_deref()),
+            server.and_then(|s| s.remote_root.as_deref()),
+            &remote_path,
+        );
 
-        self.saved_message = Some("comparing with local version…".to_string());
+        if !local_path.exists() {
+            self.saved_message = Some(format!(
+                "local file '{}' not found for compare; download first",
+                rel
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.saved_message = Some(format!("comparing {} with local version…", rel));
         cx.notify();
 
-        let s_clone = server_name.clone();
-        let r_path = remote_path.clone();
-        let pristine = pristine_path.clone();
-        let root_clone = root.clone();
         let workspace = self.workspace.clone();
-
-        let task: Task<Result<(), String>> = cx.background_spawn(async move {
-            if let Some(parent) = pristine.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let output = std::process::Command::new(resolve_helper_tool("php-deploy"))
-                .arg("download")
-                .arg("--server")
-                .arg(&s_clone)
-                .arg("--path")
-                .arg(&r_path)
-                .arg("--to")
-                .arg(&pristine)
-                .current_dir(&root_clone)
-                .output()
-                .map_err(|e| e.to_string())?;
-
-            if output.status.success() {
-                Ok(())
-            } else {
-                let err = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let message = err
-                    .lines()
-                    .chain(stdout.lines())
-                    .find(|line| !line.trim().is_empty())
-                    .map(|line| line.trim().to_string())
-                    .unwrap_or_else(|| "upload failed".to_string());
-                Err(message)
-            }
+        let window_handle = window.window_handle();
+        let abs_str = local_path.to_string_lossy().into_owned();
+        cx.defer(move |cx| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            execute_deploy_compare(
+                                workspace,
+                                window,
+                                root,
+                                server_name,
+                                Some(abs_str),
+                                remote_path,
+                                cx,
+                            );
+                        })
+                        .ok();
+                })
+                .ok();
         });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let res = task.await;
-            if let Err(err) = res {
-                this.update_in(cx, |this, _window, cx| {
-                    this.saved_message = Some(format!("compare download failed: {err}"));
-                    cx.notify();
-                }).log_err();
-                return;
-            }
-
-            if let Some(workspace) = workspace.upgrade() {
-                workspace.update_in(cx, |workspace, window, cx| {
-                    workspace.split_abs_path(pristine_path, true, window, cx).detach_and_log_err(cx);
-                }).log_err();
-            }
-        }).detach();
     }
 
     fn exclude_remote_path(
@@ -17096,28 +17159,57 @@ impl PhpPanel {
         root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let Some(root) = root else { return; };
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            return;
+        };
         if let Some(server) = self.remote_servers.iter_mut().find(|s| s.name == server_name) {
             if !server.excluded.contains(&remote_path) {
                 server.excluded.push(remote_path.clone());
             }
         }
-        let servers = self.remote_servers.iter().filter(|s| s.visible).cloned().collect::<Vec<_>>();
+        let servers = self
+            .remote_servers
+            .iter()
+            .filter(|s| s.visible)
+            .cloned()
+            .collect::<Vec<_>>();
         let active = self.active_server.as_deref();
         let _ = save_deploy_config(&root, &servers, active);
-        self.saved_message = Some(format!("excluded path: {remote_path}"));
+        let msg = format!("excluded path: {remote_path}");
+        self.saved_message = Some(msg.clone());
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                ws.show_toast(
+                    Toast::new(NotificationId::unique::<DeployNotification>(), msg).autohide(),
+                    cx,
+                );
+            });
+        }
         cx.notify();
     }
 
     fn prompt_rename_remote(
         &mut self,
-        _server_name: String,
+        server_name: String,
         remote_path: String,
-        _root: Option<PathBuf>,
+        root: Option<PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.saved_message = Some(format!("rename: {remote_path} (use remote terminal or ssh)"));
-        cx.notify();
+        let Some(root) = root.or_else(|| self.worktree_root(cx)) else {
+            self.saved_message = Some("rename failed: project root not found".to_string());
+            cx.notify();
+            return;
+        };
+        RemoteRenameModal::open(
+            self.workspace.clone(),
+            cx.entity().downgrade(),
+            server_name,
+            remote_path,
+            root,
+            window,
+            cx,
+        );
     }
 
     fn refresh_databases(&mut self, cx: &mut Context<Self>) {
@@ -17406,6 +17498,13 @@ impl PhpPanel {
                 }
             };
 
+            let proto = server
+                .protocol
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .unwrap_or("sftp");
+            let tooltip_abs = format_remote_absolute_path(server.remote_root.as_deref(), &entry.path);
+            let show_tooltip = self.remote_context_menu.is_none();
             let mut item = ListItem::new(("remote-entry", *line))
                 .indent_level(depth + 1)
                 .height(px(26.))
@@ -17416,7 +17515,9 @@ impl PhpPanel {
                 .always_show_disclosure_icon(true)
                 .start_slot(start_icon)
                 .child(Label::new(entry.name.clone()).truncate())
-                .tooltip(Tooltip::text(format!("sftp://{}/{}", server.name, entry.path)));
+                .when(show_tooltip, |item| {
+                    item.tooltip(Tooltip::text(format!("{proto}://{}{tooltip_abs}", server.name)))
+                });
             *line += 1;
             if entry.is_directory {
                 let s_name = server.name.clone();
