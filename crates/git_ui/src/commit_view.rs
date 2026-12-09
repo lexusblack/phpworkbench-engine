@@ -197,6 +197,28 @@ impl CommitView {
             stash,
             file_filter,
             false,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    pub fn open_in_new_tab(
+        commit_sha: String,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        file_filter: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::open_with_options(
+            commit_sha,
+            repo,
+            workspace,
+            None,
+            file_filter,
+            false,
+            true,
             window,
             cx,
         )
@@ -209,6 +231,7 @@ impl CommitView {
         stash: Option<usize>,
         file_filter: Option<RepoPath>,
         ignore_shallow_boundary: bool,
+        force_new_tab: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -263,17 +286,21 @@ impl CommitView {
                         let is_single_file = commit_view.read(cx).file_filter.is_some();
                         let pane = workspace.active_pane();
                         pane.update(cx, |pane, cx| {
-                            let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view.is_some_and(|view| {
-                                    let view = view.read(cx);
-                                    if is_single_file {
-                                        view.file_filter.is_some()
-                                    } else {
-                                        view.file_filter.is_none() && view.commit.sha == commit_sha
-                                    }
+                            let ix = if force_new_tab {
+                                None
+                            } else {
+                                pane.items().position(|item| {
+                                    let commit_view = item.downcast::<CommitView>();
+                                    commit_view.is_some_and(|view| {
+                                        let view = view.read(cx);
+                                        if is_single_file {
+                                            view.file_filter.is_some()
+                                        } else {
+                                            view.file_filter.is_none() && view.commit.sha == commit_sha
+                                        }
+                                    })
                                 })
-                            });
+                            };
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
@@ -628,6 +655,7 @@ impl CommitView {
                                                     stash,
                                                     file_filter,
                                                     false,
+                                                    false,
                                                     window,
                                                     cx,
                                                 )
@@ -660,6 +688,7 @@ impl CommitView {
                                     stash,
                                     file_filter.clone(),
                                     true,
+                                    false,
                                     window,
                                     cx,
                                 );

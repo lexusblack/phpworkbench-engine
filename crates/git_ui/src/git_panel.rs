@@ -95,10 +95,10 @@ use strum::{IntoEnumIterator, VariantNames};
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, DocumentationSide,
-    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle,
-    ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor, Tooltip, WithScrollbar,
-    prelude::*,
+    ButtonLike, Checkbox, Chip, CommonAnimationExt, ContextMenu, ContextMenuEntry,
+    DocumentationSide, ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu,
+    PopoverMenuHandle, ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, TintColor,
+    Tooltip, WithScrollbar, prelude::*,
 };
 use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_path::RelPath};
@@ -551,7 +551,7 @@ fn git_panel_view_options_menu(
 
 // We only allow a single remote operation at a time to avoid concurrent
 // credential prompts and competing ref/working-tree updates.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RemoteOperationKind {
     Fetch,
     Pull,
@@ -7111,19 +7111,42 @@ impl GitPanel {
                 .into_any_element()
         };
 
+        let pending = self.pending_remote_operation;
+        let is_pulling = pending == Some(RemoteOperationKind::Pull);
+        let is_pushing = pending == Some(RemoteOperationKind::Push);
+
         let update = ButtonLike::new("phpstorm-toolbar-update")
             .layer(ElevationIndex::ModalSurface)
+            .disabled(pending.is_some())
             .child(
                 h_flex()
                     .gap_1()
-                    .child(Icon::new(IconName::ArrowDown).size(IconSize::default()))
-                    .child(Label::new("Update").size(LabelSize::Default))
-                    .when(behind > 0, |this| {
+                    .child(if is_pulling {
+                        Icon::new(IconName::ArrowCircle)
+                            .size(IconSize::default())
+                            .color(Color::Accent)
+                            .with_rotate_animation(2)
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::ArrowDown)
+                            .size(IconSize::default())
+                            .into_any_element()
+                    })
+                    .child(
+                        Label::new(if is_pulling { "Updating…" } else { "Update" })
+                            .size(LabelSize::Default)
+                            .color(if is_pulling { Color::Accent } else { Color::Default }),
+                    )
+                    .when(!is_pulling && behind > 0, |this| {
                         this.child(counter(format!("↓{behind}"), Color::Info))
                     }),
             )
             .tooltip(Tooltip::for_action_title_in(
-                "Update Project (git pull)",
+                if is_pulling {
+                    "Updating project (git pull in progress…)"
+                } else {
+                    "Update Project (git pull)"
+                },
                 &git::Pull,
                 &self.focus_handle,
             ))
@@ -7152,17 +7175,36 @@ impl GitPanel {
         let repository_for_push = repository.clone();
         let push = ButtonLike::new("phpstorm-toolbar-push")
             .layer(ElevationIndex::ModalSurface)
+            .disabled(pending.is_some())
             .child(
                 h_flex()
                     .gap_1()
-                    .child(Icon::new(IconName::ExpandUp).size(IconSize::default()))
-                    .child(Label::new("Push").size(LabelSize::Default))
-                    .when(ahead > 0, |this| {
+                    .child(if is_pushing {
+                        Icon::new(IconName::ArrowCircle)
+                            .size(IconSize::default())
+                            .color(Color::Accent)
+                            .with_rotate_animation(2)
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::ExpandUp)
+                            .size(IconSize::default())
+                            .into_any_element()
+                    })
+                    .child(
+                        Label::new(if is_pushing { "Pushing…" } else { "Push" })
+                            .size(LabelSize::Default)
+                            .color(if is_pushing { Color::Accent } else { Color::Default }),
+                    )
+                    .when(!is_pushing && ahead > 0, |this| {
                         this.child(counter(format!("↑{ahead}"), Color::Success))
                     }),
             )
             .tooltip(Tooltip::for_action_title_in(
-                "Push committed changes",
+                if is_pushing {
+                    "Pushing changes (git push in progress…)"
+                } else {
+                    "Push committed changes"
+                },
                 &git::Push,
                 &self.focus_handle,
             ))
@@ -7182,6 +7224,48 @@ impl GitPanel {
             .child(commit)
             .child(push)
             .into_any_element()
+    }
+
+    fn render_remote_operation_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let op = self.pending_remote_operation?;
+        let branch_label = self
+            .active_repository
+            .as_ref()
+            .and_then(|repo| repo.read(cx).branch.as_ref().map(|b| b.name().to_string()))
+            .unwrap_or_else(|| "branch".to_string());
+        let text = match op {
+            RemoteOperationKind::Pull => format!("Updating {branch_label} (git pull)…"),
+            RemoteOperationKind::Push => format!("Pushing {branch_label} (git push)…"),
+            RemoteOperationKind::Fetch => format!("Fetching updates for {branch_label}…"),
+        };
+        let colors = cx.theme().colors();
+        Some(
+            h_flex()
+                .id("git-panel-remote-progress-banner")
+                .w_full()
+                .flex_none()
+                .px_2p5()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .bg(colors.element_active)
+                .border_b_1()
+                .border_color(colors.border_variant)
+                .child(
+                    Icon::new(IconName::ArrowCircle)
+                        .size(IconSize::XSmall)
+                        .color(Color::Accent)
+                        .with_rotate_animation(2),
+                )
+                .child(
+                    Label::new(text)
+                        .size(LabelSize::Small)
+                        .color(Color::Accent)
+                        .truncate()
+                        .flex_1(),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn render_remote_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -10842,6 +10926,7 @@ impl Render for GitPanel {
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
+                            .children(self.render_remote_operation_banner(cx))
                             .when(!self.commit_editor_expanded, |this| {
                                 this.map(|this| {
                                     if let Some(repo) = self.active_repository.clone()

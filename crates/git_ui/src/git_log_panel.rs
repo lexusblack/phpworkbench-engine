@@ -10,24 +10,28 @@ use std::process::Command;
 
 use editor::{Editor, EditorEvent};
 use gpui::{
-    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Render,
-    ScrollHandle, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions,
-    uniform_list,
+    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    Point, Render, ScrollHandle, Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
+    actions, anchored, deferred, uniform_list,
 };
+use notifications::status_toast::StatusToast;
 use project::Project;
 use project::git_store::{GitStoreEvent, Repository, RepositoryEvent};
 use time::{OffsetDateTime, UtcOffset};
 use ui::{
-    Button, ButtonSize, ButtonStyle, Color, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    Tooltip, h_flex, prelude::*, v_flex,
+    Button, ButtonSize, ButtonStyle, Color, ContextMenu, ContextMenuEntry, Icon, IconButton,
+    IconName, IconSize, Label, LabelSize, Tooltip, h_flex, prelude::*, v_flex,
 };
 use workspace::{
-    Workspace,
+    OpenOptions, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
 
 use crate::commit_view::CommitView;
+use crate::git_log_modals::{
+    GitLogPromptModal, GitPromptKind, GitResetModal, build_commit_browser_url,
+};
 
 actions!(git_log_panel, [ToggleGitLogPanel, RefreshGitLog]);
 
@@ -231,6 +235,9 @@ pub struct GitLogPanel {
     files_scroll_handle: ScrollHandle,
     detail_scroll_handle: ScrollHandle,
 
+    // Context menu (commit row or changed file row)
+    context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
+
     // Async tasks & subscriptions
     _load_refs_task: Option<Task<()>>,
     _load_commits_task: Option<Task<()>>,
@@ -418,6 +425,7 @@ impl GitLogPanel {
             selected_file_path: None,
             files_scroll_handle: ScrollHandle::new(),
             detail_scroll_handle: ScrollHandle::new(),
+            context_menu: None,
             _load_refs_task: None,
             _load_commits_task: None,
             _load_detail_task: None,
@@ -584,6 +592,1185 @@ impl GitLogPanel {
             })
             .ok();
         }));
+    }
+
+    pub(crate) fn reload_all(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_repository(cx);
+        self.refresh_all(cx);
+    }
+
+    fn show_toast(&self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let msg = message.into();
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |workspace, cx| {
+                let toast = StatusToast::new(msg, cx, |toast, _| {
+                    toast.icon(
+                        Icon::new(if is_error { IconName::Warning } else { IconName::Check })
+                            .size(IconSize::Small)
+                            .color(if is_error { Color::Error } else { Color::Success }),
+                    )
+                });
+                workspace.toggle_status_toast(toast, cx);
+            });
+        }
+    }
+
+    fn run_git_log_action(
+        &mut self,
+        args: Vec<String>,
+        success_msg: String,
+        action_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let repo = self.active_repository.clone();
+        let workspace = self.workspace.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let output = cx
+                .background_executor()
+                .spawn(async move {
+                    Command::new("git")
+                        .current_dir(&root)
+                        .args(&args)
+                        .output()
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| {
+                if let Some(repo) = repo.clone() {
+                    repo.update(cx, |repo, cx| repo.refresh(cx));
+                }
+                match output {
+                    Ok(out) if out.status.success() => {
+                        this.refresh_all(cx);
+                        this.show_toast(success_msg, false, cx);
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        let combined = match (stderr.is_empty(), stdout.is_empty()) {
+                            (false, false) => format!("{stdout}\n{stderr}"),
+                            (false, true) => stderr,
+                            (true, false) => stdout,
+                            (true, true) => format!("{action_label} failed"),
+                        };
+                        if crate::update_project_dialog::detect_pull_error_kind(&combined)
+                            == crate::update_project_dialog::PullErrorKind::Conflicts
+                        {
+                            this.refresh_all(cx);
+                            this.show_toast(
+                                format!("{action_label} hit conflicts — resolve in Conflicts dialog"),
+                                true,
+                                cx,
+                            );
+                            crate::conflicts_dialog::ConflictsDialog::open(
+                                workspace,
+                                repo,
+                                this.repo_root.clone(),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.show_toast(format!("{action_label} failed: {combined}"), true, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(format!("{action_label} failed: {err}"), true, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn create_patch_file(
+        &mut self,
+        commit_sha: String,
+        short_sha: String,
+        file_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (patch_bytes, file_name) = if let Some(rel) = file_path {
+                        let out = Command::new("git")
+                            .current_dir(&root)
+                            .args(["diff", &format!("{commit_sha}^"), &commit_sha, "--", &rel])
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        if !out.status.success() {
+                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            return Err(if err.is_empty() { "git diff failed".into() } else { err });
+                        }
+                        let base = Path::new(&rel)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "file".to_string());
+                        (out.stdout, format!("{base}-{short_sha}.patch"))
+                    } else {
+                        let out = Command::new("git")
+                            .current_dir(&root)
+                            .args(["format-patch", "-1", "--stdout", &commit_sha])
+                            .output()
+                            .map_err(|e| e.to_string())?;
+                        if !out.status.success() {
+                            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            return Err(if err.is_empty() { "git format-patch failed".into() } else { err });
+                        }
+                        (out.stdout, format!("{short_sha}.patch"))
+                    };
+                    let dest = root.join(&file_name);
+                    std::fs::write(&dest, patch_bytes).map_err(|e| e.to_string())?;
+                    Ok::<(PathBuf, String), String>((dest, file_name))
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((dest, name)) => {
+                    this.show_toast(format!("Created patch {name}"), false, cx);
+                    if let Some(ws) = workspace.upgrade() {
+                        ws.update(cx, |ws, cx| {
+                            ws.open_abs_path(dest, OpenOptions::default(), window, cx)
+                                .detach_and_log_err(cx);
+                        });
+                    }
+                }
+                Err(err) => {
+                    this.show_toast(format!("Create patch failed: {err}"), true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn compare_file_revision_with_local(
+        &mut self,
+        rev_spec: String,
+        label_suffix: String,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let local_abs = root.join(&rel_path);
+        if !local_abs.exists() {
+            self.show_toast(format!("Local file '{}' does not exist", rel_path), true, cx);
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let file_name = Path::new(&rel_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        cx.spawn_in(window, async move |this, cx| {
+            let extracted = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = Command::new("git")
+                        .current_dir(&root)
+                        .args(["show", &format!("{rev_spec}:{rel_path}")])
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(if err.is_empty() {
+                            format!("File did not exist at {rev_spec}")
+                        } else {
+                            err
+                        });
+                    }
+                    let temp_dir = std::env::temp_dir()
+                        .join("phpworkbench-git-rev")
+                        .join(&label_suffix);
+                    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+                    let rev_file = temp_dir.join(&file_name);
+                    std::fs::write(&rev_file, out.stdout).map_err(|e| e.to_string())?;
+                    Ok::<PathBuf, String>(rev_file)
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| match extracted {
+                Ok(rev_file) => {
+                    git_ui_core::file_diff_view::FileDiffView::open(
+                        rev_file,
+                        local_abs,
+                        None,
+                        workspace,
+                        window,
+                        cx,
+                    )
+                    .detach_and_log_err(cx);
+                }
+                Err(err) => {
+                    this.show_toast(format!("Compare failed: {err}"), true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_file_at_revision(
+        &mut self,
+        commit_sha: String,
+        short_sha: String,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let file_name = Path::new(&rel_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        cx.spawn_in(window, async move |this, cx| {
+            let extracted = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = Command::new("git")
+                        .current_dir(&root)
+                        .args(["show", &format!("{commit_sha}:{rel_path}")])
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(if err.is_empty() {
+                            "Could not read file at revision".into()
+                        } else {
+                            err
+                        });
+                    }
+                    let temp_dir = std::env::temp_dir()
+                        .join("phpworkbench-git-rev")
+                        .join(&short_sha);
+                    std::fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
+                    let rev_file = temp_dir.join(&file_name);
+                    std::fs::write(&rev_file, out.stdout).map_err(|e| e.to_string())?;
+                    Ok::<PathBuf, String>(rev_file)
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| match extracted {
+                Ok(rev_file) => {
+                    if let Some(ws) = workspace.upgrade() {
+                        ws.update(cx, |ws, cx| {
+                            ws.open_abs_path(rev_file, OpenOptions::default(), window, cx)
+                                .detach_and_log_err(cx);
+                        });
+                    }
+                }
+                Err(err) => {
+                    this.show_toast(format!("Open revision failed: {err}"), true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_file_diff_from_commit(
+        &mut self,
+        commit_sha: String,
+        rel_path: String,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let repo = self.active_repository.clone();
+        let label = if reverse {
+            "Revert Selected Changes"
+        } else {
+            "Cherry-Pick Selected Changes"
+        };
+        let path_for_msg = rel_path.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (from_rev, to_rev) = if reverse {
+                        (commit_sha.clone(), format!("{commit_sha}^"))
+                    } else {
+                        (format!("{commit_sha}^"), commit_sha.clone())
+                    };
+                    let diff_out = Command::new("git")
+                        .current_dir(&root)
+                        .args(["diff", &from_rev, &to_rev, "--", &rel_path])
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    if !diff_out.status.success() {
+                        let err = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+                        return Err(if err.is_empty() { "git diff failed".into() } else { err });
+                    }
+                    if diff_out.stdout.is_empty() {
+                        return Err("No diff hunks found for this file.".into());
+                    }
+                    let mut apply = Command::new("git")
+                        .current_dir(&root)
+                        .args(["apply", "--3way"])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(mut stdin) = apply.stdin.take() {
+                        use std::io::Write as _;
+                        let _ = stdin.write_all(&diff_out.stdout);
+                    }
+                    let apply_out = apply.wait_with_output().map_err(|e| e.to_string())?;
+                    if apply_out.status.success() {
+                        Ok(())
+                    } else {
+                        let err = String::from_utf8_lossy(&apply_out.stderr).trim().to_string();
+                        Err(if err.is_empty() { "git apply failed".into() } else { err })
+                    }
+                })
+                .await;
+
+            this.update_in(cx, |this, _window, cx| {
+                if let Some(repo) = repo {
+                    repo.update(cx, |repo, cx| repo.refresh(cx));
+                }
+                match res {
+                    Ok(()) => this.show_toast(format!("{label}: {path_for_msg}"), false, cx),
+                    Err(err) => this.show_toast(format!("{label} failed: {err}"), true, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_commit_in_browser(&mut self, sha: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let url = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = Command::new("git")
+                        .current_dir(&root)
+                        .args(["remote", "get-url", "origin"])
+                        .output()
+                        .ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    let remote = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    build_commit_browser_url(&remote, &sha)
+                })
+                .await;
+
+            this.update(cx, |this, cx| match url {
+                Some(url) => cx.open_url(&url),
+                None => this.show_toast(
+                    "Could not resolve remote URL for View in Browser",
+                    true,
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn deploy_commit_context_menu(
+        &mut self,
+        commit: CommitLogEntry,
+        row_ix: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_commit(Some(commit.sha.clone()), cx);
+
+        let is_head = commit
+            .decorations
+            .iter()
+            .any(|d| d.kind == DecorationKind::Head);
+        let current_branch = self
+            .refs
+            .current_branch
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_string());
+        let has_child = row_ix > 0;
+        let has_parent = row_ix + 1 < self.filtered_commit_indices.len();
+        let panel_weak = cx.entity().downgrade();
+
+        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            // Copy Revision Number
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Copy Revision Number")
+                        .icon(IconName::Copy)
+                        .handler(move |_window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()));
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.show_toast(format!("Copied revision {short}"), false, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            // Create Patch...
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Create Patch…")
+                        .icon(IconName::FileDiff)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.create_patch_file(sha.clone(), short.clone(), None, window, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            // Cherry-Pick
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Cherry-Pick")
+                        .icon(IconName::GitBranch)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec!["cherry-pick".into(), sha.clone()],
+                                        format!("Cherry-picked {short}"),
+                                        "Cherry-Pick",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // Checkout Revision
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Checkout Revision")
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec!["checkout".into(), sha.clone()],
+                                        format!("Checked out revision {short}"),
+                                        "Checkout Revision",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Show Full Commit Diff / Compare with Local
+            {
+                let sha = commit.sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Show Commit Diff")
+                        .icon(IconName::Diff)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.open_full_commit_diff(sha.clone(), window, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // Reset Current Branch to Here...
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let subject = commit.subject.clone();
+                let branch = current_branch.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Reset Current Branch to Here…")
+                        .icon(IconName::Undo)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        GitResetModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            branch.clone(),
+                                            sha.clone(),
+                                            short.clone(),
+                                            subject.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            // Revert Commit
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Revert Commit")
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec!["revert".into(), "--no-edit".into(), sha.clone()],
+                                        format!("Reverted commit {short}"),
+                                        "Revert Commit",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Undo Commit... (HEAD only)
+            {
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Undo Commit…")
+                        .disabled(!is_head)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec!["reset".into(), "--soft".into(), "HEAD~1".into()],
+                                        "Undid HEAD commit (changes kept staged)".into(),
+                                        "Undo Commit",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // Edit Commit Message... (HEAD only)
+            {
+                let short = commit.short_sha.clone();
+                let subject = commit.subject.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Edit Commit Message…")
+                        .icon(IconName::Pencil)
+                        .disabled(!is_head)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        GitLogPromptModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            GitPromptKind::EditHeadMessage {
+                                                short_sha: short.clone(),
+                                                initial_message: subject.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            // Drop Commit
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Drop Commit")
+                        .icon(IconName::Trash)
+                        .handler(move |window, cx| {
+                            let prompt = window.prompt(
+                                gpui::PromptLevel::Warning,
+                                &format!("Drop commit {short}?"),
+                                Some("Rewrites branch history using git rebase --onto <sha>^ <sha>."),
+                                &["Drop Commit", "Cancel"],
+                                cx,
+                            );
+                            let pw = pw.clone();
+                            let sha = sha.clone();
+                            let short = short.clone();
+                            window.spawn(cx, async move |cx| {
+                                if prompt.await.ok() != Some(0) {
+                                    return;
+                                }
+                                cx.update(|window, cx| {
+                                    if let Some(p) = pw.upgrade() {
+                                        p.update(cx, |p, cx| {
+                                            p.run_git_log_action(
+                                                vec![
+                                                    "rebase".into(),
+                                                    "--onto".into(),
+                                                    format!("{sha}^"),
+                                                    sha.clone(),
+                                                ],
+                                                format!("Dropped commit {short}"),
+                                                "Drop Commit",
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                                .ok();
+                            })
+                            .detach();
+                        }),
+                );
+            }
+            // Push All up to Here...
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let branch = current_branch.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Push All up to Here…")
+                        .icon(IconName::ExpandUp)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec![
+                                            "push".into(),
+                                            "origin".into(),
+                                            format!("{sha}:refs/heads/{branch}"),
+                                        ],
+                                        format!("Pushed commits up to {short} → origin/{branch}"),
+                                        "Push All up to Here",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // Rebase '<current_branch>' onto Selected Commit
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let branch = current_branch.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new(format!("Rebase '{branch}' onto Selected Commit"))
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec!["rebase".into(), sha.clone()],
+                                        format!("Rebased '{branch}' onto {short}"),
+                                        "Rebase",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // New Branch...
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("New Branch…")
+                        .icon(IconName::Plus)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        GitLogPromptModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            GitPromptKind::NewBranch {
+                                                sha: sha.clone(),
+                                                short_sha: short.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            // New Tag...
+            {
+                let sha = commit.sha.clone();
+                let short = commit.short_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("New Tag…")
+                        .icon(IconName::Bookmark)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        GitLogPromptModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            GitPromptKind::NewTag {
+                                                sha: sha.clone(),
+                                                short_sha: short.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // Go to Child Commit
+            {
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Go to Child Commit")
+                        .icon(IconName::ArrowUp)
+                        .disabled(!has_child)
+                        .handler(move |_window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| p.move_commit_selection(-1, cx));
+                            }
+                        }),
+                );
+            }
+            // Go to Parent Commit
+            {
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Go to Parent Commit")
+                        .icon(IconName::ArrowDown)
+                        .disabled(!has_parent)
+                        .handler(move |_window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| p.move_commit_selection(1, cx));
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // View in Browser
+            {
+                let sha = commit.sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("View in Browser")
+                        .icon(IconName::ArrowUpRight)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.open_commit_in_browser(sha.clone(), window, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu
+        });
+
+        window.focus(&menu.focus_handle(cx), cx);
+        let sub = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu = None;
+            cx.notify();
+        });
+        self.context_menu = Some((menu, position, sub));
+        cx.notify();
+    }
+
+    fn deploy_file_context_menu(
+        &mut self,
+        commit_sha: String,
+        file_path: String,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_file_path = Some(file_path.clone());
+        let short_sha: String = commit_sha.chars().take(8).collect();
+        let panel_weak = cx.entity().downgrade();
+
+        let menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
+            // Show Diff
+            {
+                let sha = commit_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Show Diff")
+                        .icon(IconName::Diff)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.open_file_diff(sha.clone(), path.clone(), window, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+            // Show Diff in a New Tab
+            {
+                let sha = commit_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Show Diff in a New Tab")
+                        .icon(IconName::Diff)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    let Some(repo) = p.active_repository.clone().or_else(|| {
+                                        let proj = p.project.read(cx);
+                                        proj.active_repository(cx)
+                                            .or_else(|| proj.repositories(cx).values().next().cloned())
+                                    }) else {
+                                        return;
+                                    };
+                                    if let Ok(repo_path) = git::repository::RepoPath::new(&path) {
+                                        CommitView::open_in_new_tab(
+                                            sha.clone(),
+                                            repo.downgrade(),
+                                            p.workspace.clone(),
+                                            Some(repo_path),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            // Compare with Local
+            {
+                let sha = commit_sha.clone();
+                let short = short_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Compare with Local")
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.compare_file_revision_with_local(
+                                        sha.clone(),
+                                        short.clone(),
+                                        path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Compare Before with Local
+            {
+                let rev = format!("{commit_sha}^");
+                let label = format!("{short_sha}-before");
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Compare Before with Local")
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.compare_file_revision_with_local(
+                                        rev.clone(),
+                                        label.clone(),
+                                        path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Edit Source
+            {
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Edit Source")
+                        .icon(IconName::Pencil)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        let abs = root.join(&path);
+                                        if abs.exists() {
+                                            if let Some(ws) = p.workspace.upgrade() {
+                                                ws.update(cx, |ws, cx| {
+                                                    ws.open_abs_path(
+                                                        abs,
+                                                        OpenOptions::default(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                    .detach_and_log_err(cx);
+                                                });
+                                            }
+                                        } else {
+                                            p.show_toast(
+                                                format!("Local file '{}' not found", path),
+                                                true,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }),
+                );
+            }
+            // Open Repository Version
+            {
+                let sha = commit_sha.clone();
+                let short = short_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Open Repository Version")
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.open_file_at_revision(
+                                        sha.clone(),
+                                        short.clone(),
+                                        path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu = menu.separator();
+
+            // Revert Selected Changes
+            {
+                let sha = commit_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Revert Selected Changes")
+                        .icon(IconName::Undo)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.apply_file_diff_from_commit(
+                                        sha.clone(),
+                                        path.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Cherry-Pick Selected Changes
+            {
+                let sha = commit_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Cherry-Pick Selected Changes")
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.apply_file_diff_from_commit(
+                                        sha.clone(),
+                                        path.clone(),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Create Patch...
+            {
+                let sha = commit_sha.clone();
+                let short = short_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Create Patch…")
+                        .icon(IconName::FileDiff)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.create_patch_file(
+                                        sha.clone(),
+                                        short.clone(),
+                                        Some(path.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // Get from Revision
+            {
+                let sha = commit_sha.clone();
+                let short = short_sha.clone();
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Get from Revision")
+                        .icon(IconName::Download)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.run_git_log_action(
+                                        vec![
+                                            "checkout".into(),
+                                            sha.clone(),
+                                            "--".into(),
+                                            path.clone(),
+                                        ],
+                                        format!("Restored {path} from {short}"),
+                                        "Get from Revision",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            // History Up to Here
+            {
+                let sha = commit_sha.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("History Up to Here")
+                        .icon(IconName::Clock)
+                        .handler(move |_window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.selected_filter = BranchFilter::Ref(sha.clone());
+                                    p.load_commits(cx);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+            }
+            // Copy File Path
+            {
+                let path = file_path.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Copy File Path")
+                        .icon(IconName::Copy)
+                        .handler(move |_window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.show_toast(format!("Copied {path}"), false, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+
+            menu
+        });
+
+        window.focus(&menu.focus_handle(cx), cx);
+        let sub = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu = None;
+            cx.notify();
+        });
+        self.context_menu = Some((menu, position, sub));
+        cx.notify();
     }
 
     fn open_file_diff(
@@ -1138,11 +2325,13 @@ impl GitLogPanel {
                         let is_selected = panel.selected_sha.as_deref() == Some(commit.sha.as_str());
                         let sha_click = commit.sha.clone();
                         let sha_dbl = commit.sha.clone();
+                        let commit_for_menu = commit.clone();
                         let dot_color = lane_color(commit.color_ix);
                         let is_merge = commit.parents.len() > 1;
                         let date_str = format_phpstorm_date(commit.timestamp);
                         let lane_offset = px((commit.lane.min(3) as f32) * 8.0);
                         let view_click = view.clone();
+                        let view_right_click = view.clone();
 
                         let row = h_flex()
                             .id(("git-log-commit-row", row_ix))
@@ -1154,6 +2343,21 @@ impl GitLogPanel {
                             .cursor_pointer()
                             .when(is_selected, |s| s.bg(colors.element_selected))
                             .hover(|s| s.bg(colors.element_hover))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                move |event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    view_right_click.update(cx, |this, cx| {
+                                        this.deploy_commit_context_menu(
+                                            commit_for_menu.clone(),
+                                            row_ix,
+                                            event.position,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 move |event: &MouseDownEvent, window, cx| {
@@ -1638,7 +2842,10 @@ impl GitLogPanel {
                 let selected = self.selected_file_path.as_deref() == Some(path.as_str());
                 let path_click = path.clone();
                 let path_dbl = path.clone();
+                let path_menu = path.clone();
                 let sha_dbl = commit_sha.to_string();
+                let sha_menu = commit_sha.to_string();
+                let show_tooltip = self.context_menu.is_none();
 
                 h_flex()
                     .id(("git-log-file", ix))
@@ -1651,9 +2858,26 @@ impl GitLogPanel {
                     .cursor_pointer()
                     .when(selected, |s| s.bg(colors.element_selected))
                     .hover(|s| s.bg(colors.element_hover))
-                    .tooltip(Tooltip::text(format!(
-                        "{path} (double-click to open diff)"
-                    )))
+                    .when(show_tooltip, |s| {
+                        s.tooltip(Tooltip::text(format!(
+                            "{path} (double-click to open diff, right-click for actions)"
+                        )))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !sha_menu.is_empty() {
+                                this.deploy_file_context_menu(
+                                    sha_menu.clone(),
+                                    path_menu.clone(),
+                                    event.position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1733,6 +2957,15 @@ impl Render for GitLogPanel {
                     .child(self.render_commits_pane(cx))
                     .child(self.render_details_and_files_pane(cx)),
             )
+            .children(self.context_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.clone()),
+                )
+                .with_priority(3)
+            }))
     }
 }
 
