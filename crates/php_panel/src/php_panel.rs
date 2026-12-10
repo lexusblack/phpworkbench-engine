@@ -160,6 +160,8 @@ actions!(
 
 pub mod file_transfer_panel;
 pub use file_transfer_panel::FileTransferPanel;
+pub mod services_panel;
+pub use services_panel::{ServicesPanel, ToggleServicesPanel};
 pub use zed_actions::php_panel::OpenFileTransferLog;
 
 /// Adds a SQLite file picked in the project tree as a data source.
@@ -14434,6 +14436,9 @@ impl PhpPanel {
             });
             workspace.register_action(|workspace, _: &OpenFileTransferLog, window, cx| {
                 workspace.toggle_panel_focus::<FileTransferPanel>(window, cx);
+            });
+            workspace.register_action(|workspace, _: &ToggleServicesPanel, window, cx| {
+                workspace.toggle_panel_focus::<ServicesPanel>(window, cx);
             });
         })
         .detach();

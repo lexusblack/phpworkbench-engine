@@ -816,18 +816,21 @@ pub fn register_actions(workspace: &mut Workspace, _cx: &mut Context<Workspace>)
 
     // Docker & Dev Containers (6 items)
     workspace.register_action(|workspace, _: &phpstorm_menu::ServicesDockerRegistry, window, cx| {
-        let root = get_project_root(workspace, cx);
-        spawn_terminal_task(workspace, "Docker Images", "docker", &["images"], root, window, cx);
+        if let Some(panel) = workspace.focus_panel::<php_panel::ServicesPanel>(window, cx) {
+            panel.update(cx, |panel, cx| panel.open_add_docker_registry(window, cx));
+        }
     });
 
     workspace.register_action(|workspace, _: &phpstorm_menu::ServicesDockerConnection, window, cx| {
-        let root = get_project_root(workspace, cx);
-        spawn_terminal_task(workspace, "Docker Version", "docker", &["version"], root, window, cx);
+        if let Some(panel) = workspace.focus_panel::<php_panel::ServicesPanel>(window, cx) {
+            panel.update(cx, |panel, cx| panel.open_add_docker_connection(window, cx));
+        }
     });
 
     workspace.register_action(|workspace, _: &phpstorm_menu::ServicesDockerFromContexts, window, cx| {
-        let root = get_project_root(workspace, cx);
-        spawn_terminal_task(workspace, "Docker Contexts", "docker", &["context", "ls"], root, window, cx);
+        if let Some(panel) = workspace.focus_panel::<php_panel::ServicesPanel>(window, cx) {
+            panel.update(cx, |panel, cx| panel.import_connections_from_contexts(cx));
+        }
     });
 
     workspace.register_action(|workspace, _: &phpstorm_menu::ServicesDevContainersNewConfig, window, cx| {

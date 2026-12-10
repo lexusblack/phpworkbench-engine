@@ -537,7 +537,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                         MenuItem::action("Debug (⌘5)", debug_panel::ToggleFocus),
                         MenuItem::action("Problems (⌘6)", diagnostics::Deploy),
                         MenuItem::action("Structure (⌘7)", outline_panel::ToggleFocus),
-                        MenuItem::action("Services (⌘8)", php_panel::ToggleFocus),
+                        MenuItem::action("Services (⌘8)", php_panel::ToggleServicesPanel),
                         MenuItem::action("Git (⌘9)", git_panel::ToggleFocus),
                         MenuItem::action("Backup and Sync History", phpstorm_menu::BackupAndSync),
                         MenuItem::action("Bookmarks", editor_actions::ViewBookmarks),

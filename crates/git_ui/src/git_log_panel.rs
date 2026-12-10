@@ -55,9 +55,18 @@ impl BranchFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefKind {
+    Local,
+    Remote,
+    Tag,
+}
+
 #[derive(Clone, Debug)]
 struct RefEntry {
     short_name: String,
+    kind: RefKind,
+    upstream: Option<String>,
     is_head: bool,
     ahead: usize,
     behind: usize,
@@ -613,6 +622,261 @@ impl GitLogPanel {
                 workspace.toggle_status_toast(toast, cx);
             });
         }
+    }
+
+    fn run_git_log_chain(
+        &mut self,
+        steps: Vec<Vec<String>>,
+        success_msg: String,
+        action_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let repo = self.active_repository.clone();
+        let workspace = self.workspace.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome: Result<(), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    for args in steps {
+                        let out = Command::new("git")
+                            .current_dir(&root)
+                            .args(&args)
+                            .output()
+                            .map_err(|e| format!("{action_label} failed: {e}"))?;
+                        if !out.status.success() {
+                            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            let combined = match (stderr.is_empty(), stdout.is_empty()) {
+                                (false, false) => format!("{stdout}\n{stderr}"),
+                                (false, true) => stderr,
+                                (true, false) => stdout,
+                                (true, true) => format!("{action_label} failed"),
+                            };
+                            return Err(combined);
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| {
+                if let Some(repo) = repo.clone() {
+                    repo.update(cx, |repo, cx| repo.refresh(cx));
+                }
+                match outcome {
+                    Ok(()) => {
+                        this.refresh_all(cx);
+                        this.show_toast(success_msg, false, cx);
+                    }
+                    Err(combined) => {
+                        let kind = crate::update_project_dialog::detect_pull_error_kind(&combined);
+                        if kind == crate::update_project_dialog::PullErrorKind::Conflicts {
+                            this.refresh_all(cx);
+                            this.show_toast(
+                                format!(
+                                    "{action_label} hit conflicts — resolve in Conflicts dialog"
+                                ),
+                                true,
+                                cx,
+                            );
+                            crate::conflicts_dialog::ConflictsDialog::open(
+                                workspace,
+                                repo,
+                                this.repo_root.clone(),
+                                window,
+                                cx,
+                            );
+                        } else if crate::update_project_dialog::is_divergent_branches_error(
+                            &combined,
+                        ) || kind
+                            == crate::update_project_dialog::PullErrorKind::DirtyWorkingTree
+                        {
+                            this.refresh_all(cx);
+                            crate::update_project_dialog::UpdateProjectDialog::open_for_divergent(
+                                workspace,
+                                repo,
+                                None,
+                                Some(combined),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.refresh_all(cx);
+                            this.show_toast(format!("{action_label} failed: {combined}"), true, cx);
+                        }
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn compare_branch_with_current(
+        &mut self,
+        target_ref: String,
+        current_branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.repo_root.clone() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let only_in_target = Command::new("git")
+                        .current_dir(&root)
+                        .args([
+                            "log",
+                            "--oneline",
+                            &format!("{current_branch}..{target_ref}"),
+                        ])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    let only_in_current = Command::new("git")
+                        .current_dir(&root)
+                        .args([
+                            "log",
+                            "--oneline",
+                            &format!("{target_ref}..{current_branch}"),
+                        ])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    let stat = Command::new("git")
+                        .current_dir(&root)
+                        .args(["diff", "--stat", &current_branch, &target_ref])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default();
+                    let diff = Command::new("git")
+                        .current_dir(&root)
+                        .args(["diff", &current_branch, &target_ref])
+                        .output()
+                        .map_err(|e| format!("git diff failed: {e}"))?;
+                    if !diff.status.success() {
+                        let err = String::from_utf8_lossy(&diff.stderr).trim().to_string();
+                        return Err(if err.is_empty() {
+                            "git diff failed".to_string()
+                        } else {
+                            err
+                        });
+                    }
+                    let diff_body = String::from_utf8_lossy(&diff.stdout);
+
+                    let mut content = String::new();
+                    content.push_str(&format!(
+                        "# Compare '{target_ref}' with '{current_branch}'\n\n"
+                    ));
+                    content.push_str(&format!(
+                        "## Commits in '{target_ref}' not in '{current_branch}':\n"
+                    ));
+                    if only_in_target.is_empty() {
+                        content.push_str("(none)\n");
+                    } else {
+                        content.push_str(&only_in_target);
+                        content.push('\n');
+                    }
+                    content.push_str(&format!(
+                        "\n## Commits in '{current_branch}' not in '{target_ref}':\n"
+                    ));
+                    if only_in_current.is_empty() {
+                        content.push_str("(none)\n");
+                    } else {
+                        content.push_str(&only_in_current);
+                        content.push('\n');
+                    }
+                    if !stat.is_empty() {
+                        content.push_str("\n## File Summary:\n");
+                        content.push_str(&stat);
+                        content.push('\n');
+                    }
+                    content.push_str("\n## Unified Diff:\n");
+                    if diff_body.trim().is_empty() {
+                        content.push_str("(no differences)\n");
+                    } else {
+                        content.push_str(&diff_body);
+                    }
+
+                    let dir = std::env::temp_dir().join("phpworkbench-git-compare");
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let safe_cur = current_branch.replace(['/', '\\', ':', ' '], "_");
+                    let safe_tgt = target_ref.replace(['/', '\\', ':', ' '], "_");
+                    let path = dir.join(format!("{safe_cur}..{safe_tgt}.diff"));
+                    std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+                    Ok::<PathBuf, String>(path)
+                })
+                .await;
+
+            match result {
+                Ok(path) => {
+                    workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace
+                                .open_abs_path(path, OpenOptions::default(), window, cx)
+                                .detach();
+                        })
+                        .ok();
+                }
+                Err(err) => {
+                    this.update(cx, |this, cx| {
+                        this.show_toast(format!("Compare failed: {err}"), true, cx);
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn show_diff_with_working_tree(
+        &mut self,
+        target_ref: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_repository.clone().or_else(|| {
+            let project = self.project.read(cx);
+            project
+                .active_repository(cx)
+                .or_else(|| project.repositories(cx).values().next().cloned())
+        }) else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let project = self.project.clone();
+        let window_handle = window.window_handle();
+        cx.defer(move |cx| {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            crate::branch_diff::BranchDiff::deploy_branch_diff_with_base_ref(
+                                workspace,
+                                project,
+                                repo,
+                                target_ref.into(),
+                                None,
+                                window,
+                                cx,
+                            );
+                        })
+                        .ok();
+                })
+                .ok();
+        });
     }
 
     fn run_git_log_action(
@@ -1773,6 +2037,588 @@ impl GitLogPanel {
         cx.notify();
     }
 
+    fn deploy_branch_context_menu(
+        &mut self,
+        entry: RefEntry,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_weak = cx.entity().downgrade();
+        let current_branch = self.refs.current_branch.clone();
+        let local_branch_names: HashSet<String> = self
+            .refs
+            .local_branches
+            .iter()
+            .map(|b| b.short_name.clone())
+            .collect();
+        let ref_name = entry.short_name.clone();
+        let is_head = entry.is_head;
+        let kind = entry.kind;
+        let upstream = entry.upstream.clone();
+        let cur_label = current_branch
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let menu = ContextMenu::build(window, cx, move |mut menu, _window, _cx| {
+            // 1. Checkout
+            {
+                let name = ref_name.clone();
+                let pw = panel_weak.clone();
+                let local_names = local_branch_names.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Checkout")
+                        .disabled(is_head && kind == RefKind::Local)
+                        .handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    let (args, msg) = match kind {
+                                        RefKind::Local | RefKind::Tag => (
+                                            vec!["checkout".into(), name.clone()],
+                                            format!("Checked out '{name}'"),
+                                        ),
+                                        RefKind::Remote => {
+                                            let short = name
+                                                .split_once('/')
+                                                .map(|(_, rest)| rest.to_string())
+                                                .unwrap_or_else(|| name.clone());
+                                            if local_names.contains(&short) {
+                                                (
+                                                    vec!["checkout".into(), short.clone()],
+                                                    format!("Checked out '{short}'"),
+                                                )
+                                            } else {
+                                                (
+                                                    vec![
+                                                        "checkout".into(),
+                                                        "--track".into(),
+                                                        name.clone(),
+                                                    ],
+                                                    format!("Checked out tracking branch '{short}'"),
+                                                )
+                                            }
+                                        }
+                                    };
+                                    p.run_git_log_action(args, msg, "Checkout", window, cx);
+                                });
+                            }
+                        }),
+                );
+            }
+
+            // 2. New Branch from '<ref>'...
+            {
+                let name = ref_name.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new(format!("New Branch from '{name}'…")).handler(
+                        move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        GitLogPromptModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            GitPromptKind::NewBranch {
+                                                sha: name.clone(),
+                                                short_sha: name.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        },
+                    ),
+                );
+            }
+
+            if kind == RefKind::Local {
+                // 3. Checkout and Rebase onto '<current>'
+                {
+                    let name = ref_name.clone();
+                    let cur = cur_label.clone();
+                    let pw = panel_weak.clone();
+                    let enabled = !is_head && current_branch.is_some();
+                    menu = menu.item(
+                        ContextMenuEntry::new(format!("Checkout and Rebase onto '{cur}'"))
+                            .disabled(!enabled)
+                            .handler(move |window, cx| {
+                                if !enabled {
+                                    return;
+                                }
+                                if let Some(p) = pw.upgrade() {
+                                    p.update(cx, |p, cx| {
+                                        p.run_git_log_chain(
+                                            vec![
+                                                vec!["checkout".into(), name.clone()],
+                                                vec!["rebase".into(), cur.clone()],
+                                            ],
+                                            format!("Checked out '{name}' and rebased onto '{cur}'"),
+                                            "Checkout and Rebase",
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                }
+
+                // 4. Checkout and Update
+                {
+                    let name = ref_name.clone();
+                    let pw = panel_weak.clone();
+                    let enabled = !is_head && upstream.is_some();
+                    menu = menu.item(
+                        ContextMenuEntry::new("Checkout and Update")
+                            .disabled(!enabled)
+                            .handler(move |window, cx| {
+                                if !enabled {
+                                    return;
+                                }
+                                if let Some(p) = pw.upgrade() {
+                                    p.update(cx, |p, cx| {
+                                        p.run_git_log_chain(
+                                            vec![
+                                                vec!["checkout".into(), name.clone()],
+                                                vec!["pull".into()],
+                                            ],
+                                            format!("Checked out and updated '{name}'"),
+                                            "Checkout and Update",
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                }
+            }
+
+            menu = menu.separator();
+
+            // 5. Compare with '<current>'
+            {
+                let name = ref_name.clone();
+                let cur = cur_label.clone();
+                let pw = panel_weak.clone();
+                let enabled = !(is_head && kind == RefKind::Local) && current_branch.is_some();
+                menu = menu.item(
+                    ContextMenuEntry::new(format!("Compare with '{cur}'"))
+                        .disabled(!enabled)
+                        .handler(move |window, cx| {
+                            if !enabled {
+                                return;
+                            }
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.compare_branch_with_current(
+                                        name.clone(),
+                                        cur.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+
+            // 6. Show Diff with Working Tree
+            {
+                let name = ref_name.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new("Show Diff with Working Tree").handler(
+                        move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    p.show_diff_with_working_tree(name.clone(), window, cx);
+                                });
+                            }
+                        },
+                    ),
+                );
+            }
+
+            if kind != RefKind::Tag {
+                menu = menu.separator();
+
+                // 7. Rebase '<current>' onto '<name>'
+                {
+                    let name = ref_name.clone();
+                    let cur = cur_label.clone();
+                    let pw = panel_weak.clone();
+                    let enabled = !(is_head && kind == RefKind::Local) && current_branch.is_some();
+                    menu = menu.item(
+                        ContextMenuEntry::new(format!("Rebase '{cur}' onto '{name}'"))
+                            .disabled(!enabled)
+                            .handler(move |window, cx| {
+                                if !enabled {
+                                    return;
+                                }
+                                if let Some(p) = pw.upgrade() {
+                                    p.update(cx, |p, cx| {
+                                        p.run_git_log_action(
+                                            vec!["rebase".into(), name.clone()],
+                                            format!("Rebased '{cur}' onto '{name}'"),
+                                            "Rebase",
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                }
+
+                // 8. Merge '<name>' into '<current>'
+                {
+                    let name = ref_name.clone();
+                    let cur = cur_label.clone();
+                    let pw = panel_weak.clone();
+                    let enabled = !(is_head && kind == RefKind::Local) && current_branch.is_some();
+                    menu = menu.item(
+                        ContextMenuEntry::new(format!("Merge '{name}' into '{cur}'"))
+                            .disabled(!enabled)
+                            .handler(move |window, cx| {
+                                if !enabled {
+                                    return;
+                                }
+                                if let Some(p) = pw.upgrade() {
+                                    p.update(cx, |p, cx| {
+                                        p.run_git_log_action(
+                                            vec!["merge".into(), name.clone()],
+                                            format!("Merged '{name}' into '{cur}'"),
+                                            "Merge",
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                }
+
+                if kind == RefKind::Remote {
+                    if let Some((remote, remote_branch)) = ref_name.split_once('/') {
+                        let remote = remote.to_string();
+                        let remote_branch = remote_branch.to_string();
+                        let cur = cur_label.clone();
+                        let pw1 = panel_weak.clone();
+                        let r1 = remote.clone();
+                        let rb1 = remote_branch.clone();
+                        let cur1 = cur.clone();
+                        menu = menu.item(
+                            ContextMenuEntry::new(format!("Pull into '{cur}' Using Merge"))
+                                .disabled(current_branch.is_none())
+                                .handler(move |window, cx| {
+                                    if let Some(p) = pw1.upgrade() {
+                                        p.update(cx, |p, cx| {
+                                            p.run_git_log_chain(
+                                                vec![vec![
+                                                    "pull".into(),
+                                                    "--no-rebase".into(),
+                                                    r1.clone(),
+                                                    rb1.clone(),
+                                                ]],
+                                                format!("Pulled '{r1}/{rb1}' into '{cur1}' (merge)"),
+                                                "Pull (Merge)",
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        );
+                        let pw2 = panel_weak.clone();
+                        menu = menu.item(
+                            ContextMenuEntry::new(format!("Pull into '{cur}' Using Rebase"))
+                                .disabled(current_branch.is_none())
+                                .handler(move |window, cx| {
+                                    if let Some(p) = pw2.upgrade() {
+                                        p.update(cx, |p, cx| {
+                                            p.run_git_log_chain(
+                                                vec![vec![
+                                                    "pull".into(),
+                                                    "--rebase".into(),
+                                                    remote.clone(),
+                                                    remote_branch.clone(),
+                                                ]],
+                                                format!(
+                                                    "Pulled '{remote}/{remote_branch}' into '{cur}' (rebase)"
+                                                ),
+                                                "Pull (Rebase)",
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }),
+                        );
+                    }
+                }
+            }
+
+            menu = menu.separator();
+
+            // 9. New Worktree from '<name>'...
+            {
+                let name = ref_name.clone();
+                let pw = panel_weak.clone();
+                menu = menu.item(
+                    ContextMenuEntry::new(format!("New Worktree from '{name}'…")).handler(
+                        move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        let default_path = default_worktree_path(&root, &name);
+                                        GitLogPromptModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            GitPromptKind::NewWorktree {
+                                                source_ref: name.clone(),
+                                                is_head: is_head && kind == RefKind::Local,
+                                                default_path,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        },
+                    ),
+                );
+            }
+
+            if kind == RefKind::Local {
+                menu = menu.separator();
+
+                // 10. Update
+                {
+                    let name = ref_name.clone();
+                    let up = upstream.clone();
+                    let pw = panel_weak.clone();
+                    let enabled = up.is_some();
+                    menu = menu.item(
+                        ContextMenuEntry::new("Update")
+                            .disabled(!enabled)
+                            .handler(move |window, cx| {
+                                let Some(up_ref) = up.clone() else {
+                                    return;
+                                };
+                                if let Some(p) = pw.upgrade() {
+                                    p.update(cx, |p, cx| {
+                                        if is_head {
+                                            p.run_git_log_chain(
+                                                vec![vec!["pull".into()]],
+                                                format!("Updated '{name}'"),
+                                                "Update Branch",
+                                                window,
+                                                cx,
+                                            );
+                                        } else if let Some((remote, remote_branch)) =
+                                            up_ref.split_once('/')
+                                        {
+                                            p.run_git_log_action(
+                                                vec![
+                                                    "fetch".into(),
+                                                    remote.to_string(),
+                                                    format!("{remote_branch}:{name}"),
+                                                ],
+                                                format!("Updated '{name}' from '{up_ref}'"),
+                                                "Update Branch",
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    );
+                }
+
+                // 11. Push...
+                {
+                    let name = ref_name.clone();
+                    let up = upstream.clone();
+                    let pw = panel_weak.clone();
+                    menu = menu.item(ContextMenuEntry::new("Push…").handler(move |window, cx| {
+                        if let Some(p) = pw.upgrade() {
+                            p.update(cx, |p, cx| {
+                                if is_head {
+                                    crate::push_dialog::PushDialog::open(
+                                        p.workspace.clone(),
+                                        p.active_repository.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    let remote = up
+                                        .as_deref()
+                                        .and_then(|u| u.split_once('/').map(|(r, _)| r))
+                                        .unwrap_or("origin")
+                                        .to_string();
+                                    p.run_git_log_action(
+                                        vec![
+                                            "push".into(),
+                                            "-u".into(),
+                                            remote.clone(),
+                                            name.clone(),
+                                        ],
+                                        format!("Pushed '{name}' to '{remote}'"),
+                                        "Push Branch",
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        }
+                    }));
+                }
+
+                menu = menu.separator();
+
+                // 12. Rename...
+                {
+                    let name = ref_name.clone();
+                    let pw = panel_weak.clone();
+                    menu = menu.item(
+                        ContextMenuEntry::new("Rename…").handler(move |window, cx| {
+                            if let Some(p) = pw.upgrade() {
+                                p.update(cx, |p, cx| {
+                                    if let Some(root) = p.repo_root.clone() {
+                                        GitLogPromptModal::open(
+                                            p.workspace.clone(),
+                                            cx.entity().downgrade(),
+                                            p.active_repository.clone(),
+                                            root,
+                                            GitPromptKind::RenameBranch {
+                                                old_name: name.clone(),
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                            }
+                        }),
+                    );
+                }
+            } else {
+                menu = menu.separator();
+            }
+
+            // 13. Delete
+            {
+                let name = ref_name.clone();
+                let pw = panel_weak.clone();
+                let can_delete = !(is_head && kind == RefKind::Local);
+                menu = menu.item(
+                    ContextMenuEntry::new("Delete")
+                        .disabled(!can_delete)
+                        .handler(move |window, cx| {
+                            if !can_delete {
+                                return;
+                            }
+                            let (title, detail, buttons): (String, String, Vec<&str>) = match kind {
+                                RefKind::Local => (
+                                    format!("Delete branch '{name}'?"),
+                                    "Choose Delete for a safe delete (-d) or Force Delete (-D) if unmerged.".to_string(),
+                                    vec!["Delete", "Force Delete (-D)", "Cancel"],
+                                ),
+                                RefKind::Remote => (
+                                    format!("Delete remote branch '{name}'?"),
+                                    "This removes the branch on the remote server.".to_string(),
+                                    vec!["Delete Remote Branch", "Cancel"],
+                                ),
+                                RefKind::Tag => (
+                                    format!("Delete tag '{name}'?"),
+                                    "This removes the local tag.".to_string(),
+                                    vec!["Delete Tag", "Cancel"],
+                                ),
+                            };
+                            let prompt = window.prompt(
+                                gpui::PromptLevel::Warning,
+                                &title,
+                                Some(&detail),
+                                &buttons,
+                                cx,
+                            );
+                            let pw = pw.clone();
+                            let name = name.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    let choice = prompt.await.ok();
+                                    let args_and_msg: Option<(Vec<String>, String, &'static str)> =
+                                        match (kind, choice) {
+                                            (RefKind::Local, Some(0)) => Some((
+                                                vec!["branch".into(), "-d".into(), name.clone()],
+                                                format!("Deleted branch '{name}'"),
+                                                "Delete Branch",
+                                            )),
+                                            (RefKind::Local, Some(1)) => Some((
+                                                vec!["branch".into(), "-D".into(), name.clone()],
+                                                format!("Force-deleted branch '{name}'"),
+                                                "Force Delete Branch",
+                                            )),
+                                            (RefKind::Remote, Some(0)) => {
+                                                name.split_once('/').map(|(remote, branch)| {
+                                                    (
+                                                        vec![
+                                                            "push".into(),
+                                                            remote.to_string(),
+                                                            "--delete".into(),
+                                                            branch.to_string(),
+                                                        ],
+                                                        format!("Deleted remote branch '{name}'"),
+                                                        "Delete Remote Branch",
+                                                    )
+                                                })
+                                            }
+                                            (RefKind::Tag, Some(0)) => Some((
+                                                vec!["tag".into(), "-d".into(), name.clone()],
+                                                format!("Deleted tag '{name}'"),
+                                                "Delete Tag",
+                                            )),
+                                            _ => None,
+                                        };
+                                    let Some((args, msg, label)) = args_and_msg else {
+                                        return;
+                                    };
+                                    cx.update(|window, cx| {
+                                        if let Some(p) = pw.upgrade() {
+                                            p.update(cx, |p, cx| {
+                                                p.run_git_log_action(args, msg, label, window, cx);
+                                            });
+                                        }
+                                    })
+                                    .ok();
+                                })
+                                .detach();
+                        }),
+                );
+            }
+
+            menu
+        });
+
+        window.focus(&menu.focus_handle(cx), cx);
+        let sub = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu = None;
+            cx.notify();
+        });
+        self.context_menu = Some((menu, position, sub));
+        cx.notify();
+    }
+
     fn open_file_diff(
         &mut self,
         commit_sha: String,
@@ -2076,6 +2922,7 @@ impl GitLogPanel {
             } => {
                 let selected = self.selected_filter == filter;
                 let filter_click = filter.clone();
+                let is_head_row = filter == BranchFilter::Head;
                 h_flex()
                     .id(("git-log-special", ix))
                     .w_full()
@@ -2086,6 +2933,28 @@ impl GitLogPanel {
                     .cursor_pointer()
                     .when(selected, |s| s.bg(colors.element_selected))
                     .hover(|s| s.bg(colors.element_hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            if is_head_row {
+                                cx.stop_propagation();
+                                if let Some(head_entry) = this
+                                    .refs
+                                    .local_branches
+                                    .iter()
+                                    .find(|b| b.is_head)
+                                    .cloned()
+                                {
+                                    this.deploy_branch_context_menu(
+                                        head_entry,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_branch_filter(filter_click.clone(), cx);
                     }))
@@ -2219,6 +3088,7 @@ impl GitLogPanel {
                     (a, b) => Some(format!("↑{a} ↓{b}")),
                 };
 
+                let entry_for_menu = entry.clone();
                 h_flex()
                     .id(("git-log-branch", ix))
                     .w_full()
@@ -2230,6 +3100,18 @@ impl GitLogPanel {
                     .cursor_pointer()
                     .when(selected, |s| s.bg(colors.element_selected))
                     .hover(|s| s.bg(colors.element_hover))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.deploy_branch_context_menu(
+                                entry_for_menu.clone(),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_branch_filter(target_filter.clone(), cx);
                     }))
@@ -3151,6 +4033,35 @@ fn parse_ahead_behind(track: &str) -> (usize, usize) {
     (ahead, behind)
 }
 
+fn default_worktree_path(repo_root: &Path, ref_name: &str) -> String {
+    let repo_name = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let slug: String = ref_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('-');
+    let dir_name = if slug.is_empty() {
+        format!("{repo_name}-worktree")
+    } else {
+        format!("{repo_name}-{slug}")
+    };
+    repo_root
+        .parent()
+        .map(|p| p.join(&dir_name))
+        .unwrap_or_else(|| repo_root.join(&dir_name))
+        .to_string_lossy()
+        .to_string()
+}
+
 fn fetch_refs(repo_root: &Path) -> RefsSnapshot {
     let mut snapshot = RefsSnapshot::default();
     let output = Command::new("git")
@@ -3158,7 +4069,7 @@ fn fetch_refs(repo_root: &Path) -> RefsSnapshot {
         .args([
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(HEAD)%00%(refname)%00%(refname:short)%00%(upstream:track,nobracket)",
+            "--format=%(HEAD)%00%(refname)%00%(refname:short)%00%(upstream:track,nobracket)%00%(upstream:short)",
             "refs/heads",
             "refs/remotes",
             "refs/tags",
@@ -3185,21 +4096,41 @@ fn fetch_refs(repo_root: &Path) -> RefsSnapshot {
             continue;
         }
         let (ahead, behind) = parse_ahead_behind(parts[3]);
+        let upstream = parts
+            .get(4)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         if is_head {
             snapshot.current_branch = Some(short_name.clone());
         }
-        let entry = RefEntry {
-            short_name,
-            is_head,
-            ahead,
-            behind,
-        };
         if full_ref.starts_with("refs/heads/") {
-            snapshot.local_branches.push(entry);
+            snapshot.local_branches.push(RefEntry {
+                short_name,
+                kind: RefKind::Local,
+                upstream,
+                is_head,
+                ahead,
+                behind,
+            });
         } else if full_ref.starts_with("refs/remotes/") {
-            snapshot.remote_branches.push(entry);
+            snapshot.remote_branches.push(RefEntry {
+                short_name,
+                kind: RefKind::Remote,
+                upstream: None,
+                is_head,
+                ahead,
+                behind,
+            });
         } else if full_ref.starts_with("refs/tags/") {
-            snapshot.tags.push(entry);
+            snapshot.tags.push(RefEntry {
+                short_name,
+                kind: RefKind::Tag,
+                upstream: None,
+                is_head,
+                ahead,
+                behind,
+            });
         }
     }
 

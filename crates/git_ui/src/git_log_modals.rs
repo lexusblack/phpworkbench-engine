@@ -426,9 +426,26 @@ impl Render for GitResetModal {
 
 #[derive(Clone, Debug)]
 pub enum GitPromptKind {
-    NewBranch { sha: String, short_sha: String },
-    NewTag { sha: String, short_sha: String },
-    EditHeadMessage { short_sha: String, initial_message: String },
+    NewBranch {
+        sha: String,
+        short_sha: String,
+    },
+    NewTag {
+        sha: String,
+        short_sha: String,
+    },
+    EditHeadMessage {
+        short_sha: String,
+        initial_message: String,
+    },
+    RenameBranch {
+        old_name: String,
+    },
+    NewWorktree {
+        source_ref: String,
+        is_head: bool,
+        default_path: String,
+    },
 }
 
 pub struct GitLogPromptModal {
@@ -500,8 +517,12 @@ impl GitLogPromptModal {
         let (initial, placeholder) = match &kind {
             GitPromptKind::NewBranch { .. } => (String::new(), "feature/my-branch"),
             GitPromptKind::NewTag { .. } => (String::new(), "v1.0.0"),
-            GitPromptKind::EditHeadMessage { initial_message, .. } => {
-                (initial_message.clone(), "Commit message")
+            GitPromptKind::EditHeadMessage {
+                initial_message, ..
+            } => (initial_message.clone(), "Commit message"),
+            GitPromptKind::RenameBranch { old_name } => (old_name.clone(), "new-branch-name"),
+            GitPromptKind::NewWorktree { default_path, .. } => {
+                (default_path.clone(), "/path/to/new-worktree")
             }
         };
         let input_editor = cx.new(|cx| {
@@ -566,6 +587,26 @@ impl GitLogPromptModal {
                             vec!["commit".into(), "--amend".into(), "-m".into(), val.clone()],
                             "Updated HEAD commit message".to_string(),
                         ),
+                        GitPromptKind::RenameBranch { old_name } => (
+                            vec!["branch".into(), "-m".into(), old_name.clone(), val.clone()],
+                            format!("Renamed branch '{old_name}' to '{val}'"),
+                        ),
+                        GitPromptKind::NewWorktree {
+                            source_ref,
+                            is_head,
+                            ..
+                        } => {
+                            let mut cmd_args = vec!["worktree".into(), "add".into()];
+                            if is_head {
+                                cmd_args.push("--detach".into());
+                            }
+                            cmd_args.push(val.clone());
+                            cmd_args.push(source_ref.clone());
+                            (
+                                cmd_args,
+                                format!("Created worktree at {val} from '{source_ref}'"),
+                            )
+                        }
                     };
                     let out = Command::new("git")
                         .current_dir(&root)
@@ -636,7 +677,7 @@ impl Render for GitLogPromptModal {
         let (title, subtitle, field_label, btn_label) = match &self.kind {
             GitPromptKind::NewBranch { short_sha, .. } => (
                 "Create New Branch",
-                format!("Branching from commit {short_sha}"),
+                format!("Branching from {short_sha}"),
                 "New branch name:",
                 "Create",
             ),
@@ -651,6 +692,18 @@ impl Render for GitLogPromptModal {
                 format!("Amending HEAD commit {short_sha}"),
                 "Commit message:",
                 "Save",
+            ),
+            GitPromptKind::RenameBranch { old_name } => (
+                "Rename Branch",
+                format!("Renaming local branch '{old_name}'"),
+                "New branch name:",
+                "Rename",
+            ),
+            GitPromptKind::NewWorktree { source_ref, .. } => (
+                "New Worktree",
+                format!("Creating git worktree from '{source_ref}'"),
+                "Worktree directory path:",
+                "Create Worktree",
             ),
         };
 

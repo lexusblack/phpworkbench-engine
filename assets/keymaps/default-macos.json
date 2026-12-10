@@ -729,7 +729,7 @@
       "cmd-5": ["workspace::ActivatePane", 4],
       "cmd-6": ["workspace::ActivatePane", 5],
       "cmd-7": ["workspace::ActivatePane", 6],
-      "cmd-8": ["workspace::ActivatePane", 7],
+      "cmd-8": "services_panel::ToggleServicesPanel",
       "cmd-9": "git_log_panel::ToggleGitLogPanel",
       "cmd-b": "workspace::ToggleLeftDock",
       "cmd-alt-b": "workspace::ToggleRightDock",
