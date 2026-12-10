@@ -162,6 +162,7 @@ pub mod file_transfer_panel;
 pub use file_transfer_panel::FileTransferPanel;
 pub mod services_panel;
 pub use services_panel::{ServicesPanel, ToggleServicesPanel};
+mod db_modals;
 pub use zed_actions::php_panel::OpenFileTransferLog;
 
 /// Adds a SQLite file picked in the project tree as a data source.
@@ -9162,7 +9163,7 @@ impl DataSourcesDialog {
         let task = cx.background_spawn(async move {
             let mut command = util::command::new_command(resolve_helper_tool("php-db"));
             command
-                .arg("schema")
+                .arg("check")
                 .arg("_test")
                 .arg("--config")
                 .arg(&test_path)
@@ -12553,7 +12554,7 @@ fn create_data_source_driver_label(driver: &str) -> &'static str {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct DatabaseColumn {
     pub(crate) name: String,
     pub(crate) column_type: String,
@@ -15017,12 +15018,918 @@ impl PhpPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_database_client_tab(window, cx);
-        self.saved_message = Some(format!("Visualization / ER Diagram generated for '{source_name}'"));
+        let mut md = format!("# ER Diagram: {source_name}\n\n```mermaid\nerDiagram\n");
+        let mut table_count = 0usize;
+        if let Some(DatabaseStatus::Loaded(tables)) = self.database_status.get(source_name) {
+            for table in tables {
+                table_count += 1;
+                let safe_name: String = table
+                    .name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                    .collect();
+                md.push_str(&format!("    {safe_name} {{\n"));
+                if table.columns.is_empty() {
+                    md.push_str("        string columns_not_loaded\n");
+                } else {
+                    for col in &table.columns {
+                        let ty = if col.column_type.trim().is_empty() {
+                            "string".to_string()
+                        } else {
+                            col.column_type
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+                                .collect()
+                        };
+                        let pk = if col.primary_key { " PK" } else { "" };
+                        md.push_str(&format!("        {ty} {}{pk}\n", col.name));
+                    }
+                }
+                md.push_str("    }\n");
+            }
+        }
+        if table_count == 0 {
+            md.push_str("    NO_TABLES_LOADED {\n        string hint \"Refresh_data_source_first\"\n    }\n");
+        }
+        md.push_str("```\n");
+
+        let safe_src: String = source_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let dir = std::env::temp_dir().join("phpworkbench-db");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{safe_src}-er-diagram.md"));
+        if std::fs::write(&path, md.as_bytes()).is_ok() {
+            let ws = self.workspace.clone();
+            let wh = window.window_handle();
+            cx.defer(move |cx| {
+                wh.update(cx, |_, window, cx| {
+                    ws.update(cx, |workspace, cx| {
+                        workspace
+                            .open_abs_path(path, OpenOptions::default(), window, cx)
+                            .detach();
+                    })
+                    .ok();
+                })
+                .ok();
+            });
+            self.saved_message = Some(format!("Opened ER diagram for '{source_name}' ({table_count} tables)"));
+        } else {
+            self.saved_message = Some(format!("Failed to write ER diagram for '{source_name}'"));
+        }
         cx.notify();
     }
 
+    pub(crate) fn on_ddl_executed(
+        &mut self,
+        conn: String,
+        root: PathBuf,
+        message: String,
+        refresh_schemas: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_message = Some(message);
+        self.load_database_schema(conn.clone(), root.clone(), cx);
+        if refresh_schemas {
+            self.load_database_names(conn, root, cx);
+        }
+        cx.notify();
+    }
+
+    fn execute_db_ddl(
+        &mut self,
+        conn: String,
+        root: PathBuf,
+        sql: String,
+        success_msg: String,
+        refresh_schemas: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_message = Some(format!("Running: {}…", sql.lines().next().unwrap_or("SQL")));
+        cx.notify();
+
+        let config_path = databases_config_path(&root);
+        let task = cx.background_spawn(async move {
+            let out = std::process::Command::new(resolve_helper_tool("php-db"))
+                .current_dir(&root)
+                .arg("--config")
+                .arg(&config_path)
+                .args(["query", &conn, &sql, "--allow-write"])
+                .output()
+                .map_err(|e| format!("Failed to run php-db: {e}"))?;
+            if out.status.success() {
+                Ok((conn, root))
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                Err(if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    "SQL statement failed".to_string()
+                })
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            this.update(cx, |panel, cx| match res {
+                Ok((conn, root)) => {
+                    panel.on_ddl_executed(conn, root, success_msg, refresh_schemas, cx);
+                }
+                Err(err) => {
+                    panel.saved_message = Some(format!("SQL error: {err}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn run_real_db_test_connection(
+        &mut self,
+        conn: String,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_message = Some(format!("Testing connection '{conn}'…"));
+        cx.notify();
+        let config_path = databases_config_path(&root);
+        let conn_for_msg = conn.clone();
+        let task = cx.background_spawn(async move {
+            std::process::Command::new(resolve_helper_tool("php-db"))
+                .current_dir(&root)
+                .arg("--config")
+                .arg(&config_path)
+                .args(["check", &conn, "--json"])
+                .output()
+                .map_err(|e| format!("Failed to run php-db: {e}"))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            this.update(cx, |panel, cx| {
+                panel.saved_message = Some(match res {
+                    Ok(out) if out.status.success() => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let driver = serde_json::from_str::<Value>(stdout.trim())
+                            .ok()
+                            .and_then(|v| string_field(&v, "driver"))
+                            .map(|d| format!(" ({})", driver_display_name(&d)))
+                            .unwrap_or_default();
+                        format!("Connection '{conn_for_msg}'{driver}: OK")
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let msg = first_non_empty_line(stderr.lines().chain(stdout.lines()))
+                            .unwrap_or_else(|| "connection failed".to_string());
+                        format!("Connection '{conn_for_msg}' failed: {msg}")
+                    }
+                    Err(err) => format!("Connection '{conn_for_msg}' failed: {err}"),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_temp_db_file(
+        &self,
+        file_name: &str,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, String> {
+        let dir = std::env::temp_dir().join("phpworkbench-db");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(file_name);
+        std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+        let ws = self.workspace.clone();
+        let p_open = path.clone();
+        let wh = window.window_handle();
+        cx.defer(move |cx| {
+            wh.update(cx, |_, window, cx| {
+                ws.update(cx, |workspace, cx| {
+                    workspace
+                        .open_abs_path(p_open, OpenOptions::default(), window, cx)
+                        .detach();
+                })
+                .ok();
+            })
+            .ok();
+        });
+        Ok(path)
+    }
+
+    fn fetch_table_ddl_and_open_or_copy(
+        &mut self,
+        conn: String,
+        table: String,
+        driver: String,
+        root: PathBuf,
+        cols: Vec<DatabaseColumn>,
+        copy_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_message = Some(format!("Fetching DDL for '{table}'…"));
+        cx.notify();
+        let config_path = databases_config_path(&root);
+        let table_bg = table.clone();
+        let driver_bg = driver.clone();
+        let conn_bg = conn.clone();
+
+        let task = cx.background_spawn(async move {
+            let query = if driver_bg.eq_ignore_ascii_case("mysql")
+                || driver_bg.eq_ignore_ascii_case("mariadb")
+            {
+                Some(format!(
+                    "SHOW CREATE TABLE {}",
+                    db_modals::sql_quote_ident(&driver_bg, &table_bg)
+                ))
+            } else if driver_bg.eq_ignore_ascii_case("sqlite") {
+                Some(format!(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='{}'",
+                    table_bg.replace('\'', "''")
+                ))
+            } else {
+                None
+            };
+
+            if let Some(sql) = query {
+                if let Ok(out) = std::process::Command::new(resolve_helper_tool("php-db"))
+                    .current_dir(&root)
+                    .arg("--config")
+                    .arg(&config_path)
+                    .args(["query", &conn_bg, &sql, "--json"])
+                    .output()
+                {
+                    if out.status.success() {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                            if let Some(row) = val
+                                .get("rows")
+                                .and_then(Value::as_array)
+                                .and_then(|r| r.first())
+                                .and_then(Value::as_array)
+                            {
+                                // SHOW CREATE TABLE returns [table, ddl]; sqlite_master returns [ddl]
+                                let ddl_cell = if row.len() >= 2 { &row[1] } else { &row[0] };
+                                if let Some(s) = ddl_cell.as_str() {
+                                    let cleaned = s.replace("\\n", "\n");
+                                    if !cleaned.trim().is_empty() {
+                                        return format!("{cleaned};\n");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fallback: reconstruct CREATE TABLE from introspected columns
+            let q = db_modals::sql_quote_ident(&driver_bg, &table_bg);
+            let mut ddl = format!("CREATE TABLE {q} (\n");
+            let mut defs = Vec::new();
+            let mut pks = Vec::new();
+            for col in &cols {
+                let cq = db_modals::sql_quote_ident(&driver_bg, &col.name);
+                let ty = if col.column_type.is_empty() {
+                    "TEXT"
+                } else {
+                    col.column_type.as_str()
+                };
+                defs.push(format!("    {cq} {ty}"));
+                if col.primary_key {
+                    pks.push(cq);
+                }
+            }
+            if !pks.is_empty() {
+                defs.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
+            }
+            ddl.push_str(&defs.join(",\n"));
+            ddl.push_str("\n);\n");
+            ddl
+        });
+
+        let workspace = self.workspace.clone();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let ddl = task.await;
+            this.update(cx, |panel, cx| {
+                if copy_only {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(ddl));
+                    panel.saved_message = Some(format!("Copied DDL for '{table}' to clipboard"));
+                    cx.notify();
+                } else {
+                    let safe: String = table
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                        .collect();
+                    let dir = std::env::temp_dir().join("phpworkbench-db");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = dir.join(format!("{safe}.ddl.sql"));
+                    let _ = std::fs::write(&path, ddl.as_bytes());
+                    panel.saved_message = Some(format!("Opened DDL for '{table}'"));
+                    cx.notify();
+                    let ws = workspace.clone();
+                    cx.defer(move |cx| {
+                        window_handle
+                            .update(cx, |_, window, cx| {
+                                ws.update(cx, |workspace, cx| {
+                                    workspace
+                                        .open_abs_path(path, OpenOptions::default(), window, cx)
+                                        .detach();
+                                })
+                                .ok();
+                            })
+                            .ok();
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_table_quick_docs(
+        &mut self,
+        conn: String,
+        table: String,
+        driver: String,
+        root: PathBuf,
+        cols: Vec<DatabaseColumn>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved_message = Some(format!("Loading documentation for '{table}'…"));
+        cx.notify();
+        let config_path = databases_config_path(&root);
+        let table_bg = table.clone();
+        let driver_bg = driver.clone();
+        let conn_bg = conn.clone();
+
+        let task = cx.background_spawn(async move {
+            let q = db_modals::sql_quote_ident(&driver_bg, &table_bg);
+            let count_sql = format!("SELECT COUNT(*) AS cnt FROM {q}");
+            let row_count = std::process::Command::new(resolve_helper_tool("php-db"))
+                .current_dir(&root)
+                .arg("--config")
+                .arg(&config_path)
+                .args(["query", &conn_bg, &count_sql, "--json"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+                .and_then(|v| {
+                    v.get("rows")?
+                        .as_array()?
+                        .first()?
+                        .as_array()?
+                        .first()
+                        .map(|c| match c {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                })
+                .unwrap_or_else(|| "unknown".to_string());
+
+            let ddl = if driver_bg.eq_ignore_ascii_case("mysql")
+                || driver_bg.eq_ignore_ascii_case("mariadb")
+            {
+                std::process::Command::new(resolve_helper_tool("php-db"))
+                    .current_dir(&root)
+                    .arg("--config")
+                    .arg(&config_path)
+                    .args(["query", &conn_bg, &format!("SHOW CREATE TABLE {q}"), "--json"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+                    .and_then(|v| {
+                        v.get("rows")?
+                            .as_array()?
+                            .first()?
+                            .as_array()?
+                            .get(1)?
+                            .as_str()
+                            .map(|s| s.replace("\\n", "\n"))
+                    })
+            } else {
+                None
+            };
+
+            let mut md = format!("# Table `{table_bg}`\n\n");
+            md.push_str(&format!("- **Data Source**: `{conn_bg}` ({driver_bg})\n"));
+            md.push_str(&format!("- **Row Count**: {row_count}\n"));
+            md.push_str(&format!("- **Columns**: {}\n\n", cols.len()));
+            if !cols.is_empty() {
+                md.push_str("## Columns\n\n| Column | Type | Key |\n|---|---|---|\n");
+                for c in &cols {
+                    let key = if c.primary_key { "PRIMARY KEY" } else { "" };
+                    md.push_str(&format!("| `{}` | `{}` | {} |\n", c.name, c.column_type, key));
+                }
+                md.push('\n');
+            }
+            if let Some(ddl) = ddl {
+                md.push_str("## DDL\n\n```sql\n");
+                md.push_str(&ddl);
+                md.push_str("\n```\n");
+            }
+            md
+        });
+
+        let workspace = self.workspace.clone();
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let md = task.await;
+            this.update(cx, |panel, cx| {
+                let safe: String = table
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect();
+                let dir = std::env::temp_dir().join("phpworkbench-db");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("{safe}.docs.md"));
+                let _ = std::fs::write(&path, md.as_bytes());
+                panel.saved_message = Some(format!("Opened documentation for '{table}'"));
+                cx.notify();
+                let ws = workspace.clone();
+                cx.defer(move |cx| {
+                    window_handle
+                        .update(cx, |_, window, cx| {
+                            ws.update(cx, |workspace, cx| {
+                                workspace
+                                    .open_abs_path(path, OpenOptions::default(), window, cx)
+                                    .detach();
+                            })
+                            .ok();
+                        })
+                        .ok();
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn export_table_to_file(
+        &mut self,
+        conn: String,
+        table: String,
+        driver: String,
+        root: PathBuf,
+        as_sql: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = if as_sql { "sql" } else { "csv" };
+        let suggested = format!("{table}.{ext}");
+        let prompt = cx.prompt_for_new_path(&root, Some(&suggested));
+        let config_path = databases_config_path(&root);
+        let workspace = self.workspace.clone();
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest_path))) = prompt.await else {
+                return;
+            };
+            this.update(cx, |panel, cx| {
+                panel.saved_message = Some(format!("Exporting '{table}' to {}…", dest_path.display()));
+                cx.notify();
+            })
+            .ok();
+
+            let table_bg = table.clone();
+            let driver_bg = driver.clone();
+            let dest_bg = dest_path.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let q = db_modals::sql_quote_ident(&driver_bg, &table_bg);
+                    let sql = format!("SELECT * FROM {q}");
+                    let out = std::process::Command::new(resolve_helper_tool("php-db"))
+                        .current_dir(&root)
+                        .arg("--config")
+                        .arg(&config_path)
+                        .args(["query", &conn, &sql, "--json"])
+                        .output()
+                        .map_err(|e| format!("Failed to run php-db: {e}"))?;
+                    if !out.status.success() {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        return Err(if err.is_empty() { "Export query failed".into() } else { err });
+                    }
+                    let val: Value = serde_json::from_slice(&out.stdout)
+                        .map_err(|e| format!("Invalid query JSON: {e}"))?;
+                    let columns: Vec<String> = val
+                        .get("columns")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let rows: Vec<Vec<Value>> = val
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|r| r.as_array().cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let mut output_text = String::new();
+                    if as_sql {
+                        let col_list = columns
+                            .iter()
+                            .map(|c| db_modals::sql_quote_ident(&driver_bg, c))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        output_text.push_str(&format!("-- Export of {q} ({} rows)\n\n", rows.len()));
+                        for row in &rows {
+                            let vals = row
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Null => "NULL".to_string(),
+                                    Value::Number(n) => n.to_string(),
+                                    Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                                    Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+                                    other => format!("'{}'", other.to_string().replace('\'', "''")),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            output_text.push_str(&format!(
+                                "INSERT INTO {q} ({col_list}) VALUES ({vals});\n"
+                            ));
+                        }
+                    } else {
+                        let escape_csv = |s: &str| {
+                            if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+                                format!("\"{}\"", s.replace('"', "\"\""))
+                            } else {
+                                s.to_string()
+                            }
+                        };
+                        output_text.push_str(
+                            &columns
+                                .iter()
+                                .map(|c| escape_csv(c))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        );
+                        output_text.push('\n');
+                        for row in &rows {
+                            let line = row
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Null => String::new(),
+                                    Value::String(s) => escape_csv(s),
+                                    other => escape_csv(&other.to_string()),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            output_text.push_str(&line);
+                            output_text.push('\n');
+                        }
+                    }
+
+                    std::fs::write(&dest_bg, output_text.as_bytes())
+                        .map_err(|e| format!("Failed to write export file: {e}"))?;
+                    Ok::<(PathBuf, usize), String>((dest_bg, rows.len()))
+                })
+                .await;
+
+            this.update(cx, |panel, cx| match res {
+                Ok((path, count)) => {
+                    panel.saved_message =
+                        Some(format!("Exported {count} rows from '{table}' to {}", path.display()));
+                    cx.notify();
+                    let ws = workspace.clone();
+                    cx.defer(move |cx| {
+                        window_handle
+                            .update(cx, |_, window, cx| {
+                                ws.update(cx, |workspace, cx| {
+                                    workspace
+                                        .open_abs_path(path, OpenOptions::default(), window, cx)
+                                        .detach();
+                                })
+                                .ok();
+                            })
+                            .ok();
+                    });
+                }
+                Err(err) => {
+                    panel.saved_message = Some(format!("Export failed: {err}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn import_data_into_table(
+        &mut self,
+        conn: String,
+        table: Option<String>,
+        driver: String,
+        root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select .sql or .csv file to import".into()),
+        });
+        let config_path = databases_config_path(&root);
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(file_path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |panel, cx| {
+                panel.saved_message = Some(format!("Importing {}…", file_path.display()));
+                cx.notify();
+            })
+            .ok();
+
+            let conn_bg = conn.clone();
+            let root_bg = root.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = std::fs::read_to_string(&file_path)
+                        .map_err(|e| format!("Failed to read file: {e}"))?;
+                    let is_csv = file_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"));
+
+                    let sql_to_run = if is_csv {
+                        let Some(tbl) = table else {
+                            return Err("CSV import requires selecting a target table.".to_string());
+                        };
+                        let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
+                        let header_line = lines
+                            .next()
+                            .ok_or_else(|| "CSV file is empty".to_string())?;
+                        let headers = db_modals::parse_simple_csv_line(header_line);
+                        if headers.is_empty() {
+                            return Err("CSV header row has no columns".to_string());
+                        }
+                        let q = db_modals::sql_quote_ident(&driver, &tbl);
+                        let cols_sql = headers
+                            .iter()
+                            .map(|h| db_modals::sql_quote_ident(&driver, h))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let mut batch = String::new();
+                        for line in lines {
+                            let cells = db_modals::parse_simple_csv_line(line);
+                            let mut vals = Vec::new();
+                            for ix in 0..headers.len() {
+                                let cell = cells.get(ix).map(String::as_str).unwrap_or("");
+                                if cell.is_empty() {
+                                    vals.push("NULL".to_string());
+                                } else {
+                                    vals.push(format!("'{}'", cell.replace('\'', "''")));
+                                }
+                            }
+                            batch.push_str(&format!(
+                                "INSERT INTO {q} ({cols_sql}) VALUES ({});\n",
+                                vals.join(", ")
+                            ));
+                        }
+                        batch
+                    } else {
+                        raw
+                    };
+
+                    if sql_to_run.trim().is_empty() {
+                        return Err("Nothing to import (empty file).".to_string());
+                    }
+
+                    let out = std::process::Command::new(resolve_helper_tool("php-db"))
+                        .current_dir(&root_bg)
+                        .arg("--config")
+                        .arg(&config_path)
+                        .args(["query", &conn_bg, &sql_to_run, "--allow-write"])
+                        .output()
+                        .map_err(|e| format!("Failed to run php-db: {e}"))?;
+                    if out.status.success() {
+                        Ok(file_path)
+                    } else {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        Err(if !stderr.is_empty() {
+                            stderr
+                        } else if !stdout.is_empty() {
+                            stdout
+                        } else {
+                            "Import SQL failed".to_string()
+                        })
+                    }
+                })
+                .await;
+
+            this.update(cx, |panel, cx| match res {
+                Ok(path) => {
+                    panel.on_ddl_executed(
+                        conn,
+                        root,
+                        format!("Imported {}", path.file_name().and_then(|s| s.to_str()).unwrap_or("file")),
+                        true,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    panel.saved_message = Some(format!("Import failed: {err}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn dump_schema_to_sql_file(
+        &mut self,
+        conn: String,
+        schema_label: String,
+        driver: String,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = format!("{schema_label}_dump.sql");
+        let prompt = cx.prompt_for_new_path(&root, Some(&suggested));
+        let config_path = databases_config_path(&root);
+        let fallback_ddl = self.build_ddl_for_source(&conn);
+        let tables: Vec<String> = match self.database_status.get(&conn) {
+            Some(DatabaseStatus::Loaded(list)) => list.iter().map(|t| t.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let workspace = self.workspace.clone();
+        let window_handle = window.window_handle();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest_path))) = prompt.await else {
+                return;
+            };
+            this.update(cx, |panel, cx| {
+                panel.saved_message = Some(format!("Dumping '{schema_label}' to {}…", dest_path.display()));
+                cx.notify();
+            })
+            .ok();
+
+            let dest_bg = dest_path.clone();
+            let schema_label_bg = schema_label.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut dump = format!(
+                        "-- SQL Dump for '{schema_label_bg}' (connection: {conn}, driver: {driver})\n\n"
+                    );
+                    if tables.is_empty() {
+                        dump.push_str(&fallback_ddl);
+                    } else {
+                        for tbl in &tables {
+                            let q = db_modals::sql_quote_ident(&driver, tbl);
+                            // 1. Table DDL
+                            if driver.eq_ignore_ascii_case("mysql")
+                                || driver.eq_ignore_ascii_case("mariadb")
+                            {
+                                if let Ok(out) = std::process::Command::new(resolve_helper_tool("php-db"))
+                                    .current_dir(&root)
+                                    .arg("--config")
+                                    .arg(&config_path)
+                                    .args(["query", &conn, &format!("SHOW CREATE TABLE {q}"), "--json"])
+                                    .output()
+                                {
+                                    if out.status.success() {
+                                        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                                            if let Some(s) = v
+                                                .get("rows")
+                                                .and_then(Value::as_array)
+                                                .and_then(|r| r.first())
+                                                .and_then(Value::as_array)
+                                                .and_then(|r| r.get(1))
+                                                .and_then(Value::as_str)
+                                            {
+                                                dump.push_str(&s.replace("\\n", "\n"));
+                                                dump.push_str(";\n\n");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // 2. Table rows
+                            if let Ok(out) = std::process::Command::new(resolve_helper_tool("php-db"))
+                                .current_dir(&root)
+                                .arg("--config")
+                                .arg(&config_path)
+                                .args(["query", &conn, &format!("SELECT * FROM {q}"), "--json"])
+                                .output()
+                            {
+                                if out.status.success() {
+                                    if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
+                                        let cols: Vec<String> = val
+                                            .get("columns")
+                                            .and_then(Value::as_array)
+                                            .map(|a| {
+                                                a.iter()
+                                                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        let col_list = cols
+                                            .iter()
+                                            .map(|c| db_modals::sql_quote_ident(&driver, c))
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        if let Some(rows) = val.get("rows").and_then(Value::as_array) {
+                                            for row in rows {
+                                                if let Some(cells) = row.as_array() {
+                                                    let vals = cells
+                                                        .iter()
+                                                        .map(|v| match v {
+                                                            Value::Null => "NULL".to_string(),
+                                                            Value::Number(n) => n.to_string(),
+                                                            Value::Bool(b) => {
+                                                                if *b { "1" } else { "0" }.to_string()
+                                                            }
+                                                            Value::String(s) => format!(
+                                                                "'{}'",
+                                                                s.replace('\'', "''")
+                                                            ),
+                                                            other => format!(
+                                                                "'{}'",
+                                                                other.to_string().replace('\'', "''")
+                                                            ),
+                                                        })
+                                                        .collect::<Vec<_>>()
+                                                        .join(", ");
+                                                    dump.push_str(&format!(
+                                                        "INSERT INTO {q} ({col_list}) VALUES ({vals});\n"
+                                                    ));
+                                                }
+                                            }
+                                            if !rows.is_empty() {
+                                                dump.push('\n');
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::fs::write(&dest_bg, dump.as_bytes())
+                        .map_err(|e| format!("Failed to write dump file: {e}"))?;
+                    Ok::<PathBuf, String>(dest_bg)
+                })
+                .await;
+
+            this.update(cx, |panel, cx| match res {
+                Ok(path) => {
+                    panel.saved_message =
+                        Some(format!("Dumped '{schema_label}' to {}", path.display()));
+                    cx.notify();
+                    let ws = workspace.clone();
+                    cx.defer(move |cx| {
+                        window_handle
+                            .update(cx, |_, window, cx| {
+                                ws.update(cx, |workspace, cx| {
+                                    workspace
+                                        .open_abs_path(path, OpenOptions::default(), window, cx)
+                                        .detach();
+                                })
+                                .ok();
+                            })
+                            .ok();
+                    });
+                }
+                Err(err) => {
+                    panel.saved_message = Some(format!("Dump failed: {err}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn deploy_db_context_menu(
+
         &mut self,
         name: String,
         position: Point<Pixels>,
@@ -15521,6 +16428,8 @@ impl PhpPanel {
             // Group 6: SQL Scripts >, Tools >, Import/Export >, Diagrams >, DDL Mapping >
             {
                 let n = s_name.clone();
+                let d_str = driver_str.clone();
+                let r = r_opt.clone();
                 let pw = panel_weak.clone();
                 menu = menu.submenu("SQL Scripts", move |sub, _, _| {
                     let n1 = n.clone();
@@ -15538,26 +16447,46 @@ impl PhpPanel {
                             }),
                     );
                     let n2 = n.clone();
+                    let d2 = d_str.clone();
+                    let r2 = r.clone();
                     let pw2 = pw.clone();
                     let sub = sub.item(
-                        ContextMenuEntry::new("Run SQL Script…")
-                            .handler(move |window, cx| {
+                        ContextMenuEntry::new("Run SQL Script File…")
+                            .handler(move |_w, cx| {
                                 if let Some(panel) = pw2.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.open_sql_form(n2.clone(), window, cx);
+                                        if let Some(root) = r2.clone() {
+                                            panel.import_data_into_table(
+                                                n2.clone(),
+                                                None,
+                                                d2.clone(),
+                                                root,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 }
                             }),
                     );
                     let n3 = n.clone();
+                    let d3 = d_str.clone();
+                    let r3 = r.clone();
                     let pw3 = pw.clone();
                     sub.item(
-                        ContextMenuEntry::new("Dump with mysqldump / sqlite3…")
-                            .handler(move |_w, cx| {
+                        ContextMenuEntry::new("Dump to SQL File…")
+                            .handler(move |window, cx| {
                                 if let Some(panel) = pw3.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Dump SQL script for '{n3}' initialized"));
-                                        cx.notify();
+                                        if let Some(root) = r3.clone() {
+                                            panel.dump_schema_to_sql_file(
+                                                n3.clone(),
+                                                n3.clone(),
+                                                d3.clone(),
+                                                root,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 }
                             }),
@@ -15570,15 +16499,13 @@ impl PhpPanel {
                 let r = r_opt.clone();
                 let pw = panel_weak.clone();
                 menu = menu.submenu("Tools", move |sub, _, _| {
-                    let pw1 = pw.clone();
+                    let n1 = n.clone();
+                    let r1 = r.clone();
                     let sub = sub.item(
                         ContextMenuEntry::new("Manage Shown Schemas…")
                             .handler(move |_w, cx| {
-                                if let Some(panel) = pw1.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some("Manage Shown Schemas: all schemas active".to_string());
-                                        cx.notify();
-                                    });
+                                if let Some(root) = r1.clone() {
+                                    open_data_sources_window_for_source(root, n1.clone(), cx);
                                 }
                             }),
                     );
@@ -15591,8 +16518,10 @@ impl PhpPanel {
                                 if let Some(panel) = pw2.upgrade() {
                                     panel.update(cx, |panel, cx| {
                                         panel.database_status.remove(&n2);
+                                        panel.db_names_status.remove(&n2);
                                         if let Some(root) = r2.clone() {
-                                            panel.load_database_schema(n2.clone(), root, cx);
+                                            panel.load_database_schema(n2.clone(), root.clone(), cx);
+                                            panel.load_database_names(n2.clone(), root, cx);
                                         }
                                         panel.saved_message = Some(format!("Force refreshed '{n2}'"));
                                         cx.notify();
@@ -15620,43 +16549,51 @@ impl PhpPanel {
 
             {
                 let n = s_name.clone();
+                let d_str = driver_str.clone();
+                let r = r_opt.clone();
                 let pw = panel_weak.clone();
                 menu = menu.submenu("Import/Export", move |sub, _, _| {
                     let n1 = n.clone();
+                    let d1 = d_str.clone();
+                    let r1 = r.clone();
                     let pw1 = pw.clone();
                     let sub = sub.item(
-                        ContextMenuEntry::new("Export Data to File…")
-                            .handler(move |_w, cx| {
+                        ContextMenuEntry::new("Export Schema & Data to SQL File…")
+                            .handler(move |window, cx| {
                                 if let Some(panel) = pw1.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Export Data for '{n1}' (CSV/JSON/SQL)"));
-                                        cx.notify();
+                                        if let Some(root) = r1.clone() {
+                                            panel.dump_schema_to_sql_file(
+                                                n1.clone(),
+                                                n1.clone(),
+                                                d1.clone(),
+                                                root,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 }
                             }),
                     );
                     let n2 = n.clone();
+                    let d2 = d_str.clone();
+                    let r2 = r.clone();
                     let pw2 = pw.clone();
-                    let sub = sub.item(
-                        ContextMenuEntry::new("Import Data from File…")
+                    sub.item(
+                        ContextMenuEntry::new("Import SQL Script from File…")
                             .handler(move |_w, cx| {
                                 if let Some(panel) = pw2.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Import Data to '{n2}'"));
-                                        cx.notify();
-                                    });
-                                }
-                            }),
-                    );
-                    let n3 = n.clone();
-                    let pw3 = pw.clone();
-                    sub.item(
-                        ContextMenuEntry::new("Dump Data to SQL File")
-                            .handler(move |_w, cx| {
-                                if let Some(panel) = pw3.upgrade() {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Dump Data for '{n3}'"));
-                                        cx.notify();
+                                        if let Some(root) = r2.clone() {
+                                            panel.import_data_into_table(
+                                                n2.clone(),
+                                                None,
+                                                d2.clone(),
+                                                root,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 }
                             }),
@@ -15720,34 +16657,38 @@ impl PhpPanel {
             // Group 7: Diagnostics >
             {
                 let n = s_name.clone();
-                let h = host_str.clone();
-                let t = target_str.clone();
+                let r = r_opt.clone();
                 let pw = panel_weak.clone();
                 menu = menu.submenu("Diagnostics", move |sub, _, _| {
                     let n1 = n.clone();
-                    let h1 = h.clone();
-                    let t1 = t.clone();
+                    let r1 = r.clone();
                     let pw1 = pw.clone();
                     let sub = sub.item(
                         ContextMenuEntry::new("Test Connection")
                             .handler(move |_w, cx| {
                                 if let Some(panel) = pw1.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Connection test to {n1} ({h1}:{t1}): OK!"));
-                                        cx.notify();
+                                        if let Some(root) = r1.clone() {
+                                            panel.run_real_db_test_connection(n1.clone(), root, cx);
+                                        }
                                     });
                                 }
                             }),
                     );
                     let n2 = n.clone();
+                    let r2 = r.clone();
                     let pw2 = pw.clone();
                     let sub = sub.item(
                         ContextMenuEntry::new("Diagnostic Refresh")
                             .handler(move |_w, cx| {
                                 if let Some(panel) = pw2.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Diagnostic refresh completed for '{n2}'"));
-                                        cx.notify();
+                                        panel.database_status.remove(&n2);
+                                        panel.db_names_status.remove(&n2);
+                                        if let Some(root) = r2.clone() {
+                                            panel.load_database_schema(n2.clone(), root.clone(), cx);
+                                            panel.load_database_names(n2.clone(), root, cx);
+                                        }
                                     });
                                 }
                             }),
@@ -15756,10 +16697,21 @@ impl PhpPanel {
                     let pw3 = pw.clone();
                     sub.item(
                         ContextMenuEntry::new("Dump Database Model")
-                            .handler(move |_w, cx| {
+                            .handler(move |window, cx| {
                                 if let Some(panel) = pw3.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.saved_message = Some(format!("Dumped database model for '{n3}'"));
+                                        let ddl = panel.build_ddl_for_source(&n3);
+                                        let safe: String = n3
+                                            .chars()
+                                            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                                            .collect();
+                                        let _ = panel.open_temp_db_file(
+                                            &format!("{safe}.model.sql"),
+                                            &ddl,
+                                            window,
+                                            cx,
+                                        );
+                                        panel.saved_message = Some(format!("Opened database model for '{n3}'"));
                                         cx.notify();
                                     });
                                 }
@@ -15824,13 +16776,24 @@ impl PhpPanel {
         let panel_weak = cx.entity().downgrade();
         let conn = connection_name.clone();
         let schema = schema_name.clone();
+        let driver = self
+            .databases
+            .iter()
+            .find(|d| d.name == connection_name)
+            .and_then(|d| d.driver.clone())
+            .unwrap_or_else(|| "mysql".to_string());
 
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
             // Group 1: New >
             {
                 let pw = panel_weak.clone();
+                let c = conn.clone();
+                let s = schema.clone();
+                let d = driver.clone();
+                let r = root_opt.clone();
                 menu = menu.submenu_with_icon("New", IconName::Plus, move |sub, _, _| {
                     let pw1 = pw.clone();
+                    let c1 = c.clone();
                     let sub = sub.item(
                         ContextMenuEntry::new("Query Console")
                             .icon(IconName::Terminal)
@@ -15838,7 +16801,7 @@ impl PhpPanel {
                             .handler(move |window, cx| {
                                 if let Some(panel) = pw1.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.open_database_client_tab(window, cx);
+                                        panel.open_sql_form(c1.clone(), window, cx);
                                     });
                                 }
                             }),
@@ -15856,9 +16819,74 @@ impl PhpPanel {
                             }),
                     );
                     let sub = sub.separator();
-                    let sub = sub.item(ContextMenuEntry::new("Table").icon(IconName::Table).handler(|_, _| {}));
-                    let sub = sub.item(ContextMenuEntry::new("View").handler(|_, _| {}));
-                    sub.item(ContextMenuEntry::new("Schema").handler(|_, _| {}))
+                    let pw3 = pw.clone();
+                    let c3 = c.clone();
+                    let s3 = s.clone();
+                    let d3 = d.clone();
+                    let r3 = r.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new("Table")
+                            .icon(IconName::Table)
+                            .handler(move |window, cx| {
+                                if let (Some(panel), Some(root)) = (pw3.upgrade(), r3.clone()) {
+                                    let ws = panel.read(cx).workspace.clone();
+                                    db_modals::DbActionModal::open(
+                                        ws,
+                                        pw3.clone(),
+                                        root,
+                                        db_modals::DbModalKind::NewTable {
+                                            connection: c3.clone(),
+                                            driver: d3.clone(),
+                                            schema: s3.clone(),
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
+                    );
+                    let pw4 = pw.clone();
+                    let c4 = c.clone();
+                    let s4 = s.clone();
+                    let d4 = d.clone();
+                    let r4 = r.clone();
+                    let sub = sub.item(ContextMenuEntry::new("View").handler(move |window, cx| {
+                        if let (Some(panel), Some(root)) = (pw4.upgrade(), r4.clone()) {
+                            let ws = panel.read(cx).workspace.clone();
+                            db_modals::DbActionModal::open(
+                                ws,
+                                pw4.clone(),
+                                root,
+                                db_modals::DbModalKind::NewView {
+                                    connection: c4.clone(),
+                                    driver: d4.clone(),
+                                    schema: s4.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }));
+                    let pw5 = pw.clone();
+                    let c5 = c.clone();
+                    let d5 = d.clone();
+                    let r5 = r.clone();
+                    sub.item(ContextMenuEntry::new("Schema").handler(move |window, cx| {
+                        if let (Some(panel), Some(root)) = (pw5.upgrade(), r5.clone()) {
+                            let ws = panel.read(cx).workspace.clone();
+                            db_modals::DbActionModal::open(
+                                ws,
+                                pw5.clone(),
+                                root,
+                                db_modals::DbModalKind::NewSchema {
+                                    connection: c5.clone(),
+                                    driver: d5.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                 });
             }
 
@@ -15890,7 +16918,8 @@ impl PhpPanel {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
                                     if let Some(root) = r.clone() {
-                                        panel.load_database_schema(c.clone(), root, cx);
+                                        panel.load_database_schema(c.clone(), root.clone(), cx);
+                                        panel.load_database_names(c.clone(), root, cx);
                                     }
                                 });
                             }
@@ -15921,15 +16950,30 @@ impl PhpPanel {
 
             // Group 4: Quick Documentation (F1)
             {
+                let c = conn.clone();
                 let s = schema.clone();
+                let d = driver.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Quick Documentation")
                         .shortcut("F1")
-                        .handler(move |_, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("Schema: {s}"));
+                                    let mut md = format!("# Schema `{s}`\n\n- **Connection**: `{c}` ({d})\n\n## Tables\n\n");
+                                    if let Some(DatabaseStatus::Loaded(tables)) = panel.database_status.get(&c) {
+                                        for t in tables {
+                                            md.push_str(&format!("- `{}` ({} columns)\n", t.name, t.columns.len()));
+                                        }
+                                    } else {
+                                        md.push_str("(click Refresh to load table list)\n");
+                                    }
+                                    let safe: String = s
+                                        .chars()
+                                        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' })
+                                        .collect();
+                                    let _ = panel.open_temp_db_file(&format!("{safe}.schema.docs.md"), &md, window, cx);
+                                    panel.saved_message = Some(format!("Opened documentation for schema '{s}'"));
                                     cx.notify();
                                 });
                             }
@@ -15941,25 +16985,95 @@ impl PhpPanel {
 
             // Group 5: SQL Scripts >, Import/Export >, Diagrams >
             {
-                let s = schema.clone();
+                let c = conn.clone();
+                let pw = panel_weak.clone();
                 menu = menu.submenu("SQL Scripts", move |sub, _, _| {
-                    let s1 = s.clone();
-                    let sub = sub.item(ContextMenuEntry::new("SQL Generator…").shortcut("⌘⌥G").handler(|_, _| {}));
+                    let c1 = c.clone();
+                    let pw1 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new("SQL Generator…")
+                            .shortcut("⌘⌥G")
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw1.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        let ddl = panel.build_ddl_for_source(&c1);
+                                        let safe: String = c1
+                                            .chars()
+                                            .map(|ch| if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' { ch } else { '_' })
+                                            .collect();
+                                        let _ = panel.open_temp_db_file(&format!("{safe}.ddl.sql"), &ddl, window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                    let c2 = c.clone();
+                    let pw2 = pw.clone();
                     sub.item(
                         ContextMenuEntry::new("Generate DDL to Clipboard")
                             .handler(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("CREATE SCHEMA `{s1}`;")));
+                                if let Some(panel) = pw2.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.copy_ddl_to_clipboard(&c2, cx);
+                                    });
+                                }
                             }),
                     )
                 });
             }
 
             {
+                let c = conn.clone();
                 let s = schema.clone();
+                let d = driver.clone();
+                let r = root_opt.clone();
+                let pw = panel_weak.clone();
                 menu = menu.submenu("Import/Export", move |sub, _, _| {
+                    let c1 = c.clone();
                     let s1 = s.clone();
-                    let sub = sub.item(ContextMenuEntry::new("Export Schema to File…").handler(|_, _| {}));
-                    sub.item(ContextMenuEntry::new(format!("Dump `{s1}` with mysqldump…")).handler(|_, _| {}))
+                    let d1 = d.clone();
+                    let r1 = r.clone();
+                    let pw1 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new("Export Schema & Data to SQL File…")
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw1.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if let Some(root) = r1.clone() {
+                                            panel.dump_schema_to_sql_file(
+                                                c1.clone(),
+                                                s1.clone(),
+                                                d1.clone(),
+                                                root,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    );
+                    let c2 = c.clone();
+                    let d2 = d.clone();
+                    let r2 = r.clone();
+                    let pw2 = pw.clone();
+                    sub.item(
+                        ContextMenuEntry::new("Import SQL Script from File…")
+                            .handler(move |_w, cx| {
+                                if let Some(panel) = pw2.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if let Some(root) = r2.clone() {
+                                            panel.import_data_into_table(
+                                                c2.clone(),
+                                                None,
+                                                d2.clone(),
+                                                root,
+                                                cx,
+                                            );
+                                        }
+                                    });
+                                }
+                            }),
+                    )
                 });
             }
 
@@ -15986,22 +17100,53 @@ impl PhpPanel {
 
             menu = menu.separator();
 
-            // Group 6: Drop… (⌦)
+            // Group 6: Drop… (⌦) — REAL confirmation dialog + DROP SCHEMA!
             {
+                let c = conn.clone();
                 let s = schema.clone();
+                let d = driver.clone();
+                let r = root_opt.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Drop…")
                         .icon(IconName::Trash)
                         .icon_color(Color::Error)
                         .shortcut("⌦")
-                        .handler(move |_, cx| {
-                            if let Some(panel) = pw.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("DROP SCHEMA `{s}` (requires confirmation)"));
-                                    cx.notify();
-                                });
-                            }
+                        .handler(move |window, cx| {
+                            let sql = db_modals::build_drop_schema_sql(&d, &s);
+                            let prompt = window.prompt(
+                                gpui::PromptLevel::Warning,
+                                &format!("Drop schema '{s}'?"),
+                                Some(&format!("This will permanently execute:\n{sql}")),
+                                &["Drop Schema", "Cancel"],
+                                cx,
+                            );
+                            let pw = pw.clone();
+                            let c = c.clone();
+                            let s = s.clone();
+                            let r = r.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    if prompt.await.ok() != Some(0) {
+                                        return;
+                                    }
+                                    cx.update(|_w, cx| {
+                                        if let (Some(panel), Some(root)) = (pw.upgrade(), r) {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.execute_db_ddl(
+                                                    c,
+                                                    root,
+                                                    sql,
+                                                    format!("Dropped schema '{s}'"),
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .ok();
+                                })
+                                .detach();
                         }),
                 );
             }
@@ -16041,6 +17186,9 @@ impl PhpPanel {
         let label = table_label.clone();
         let t_name = table_name.clone();
         let driver = table_driver.clone();
+        let driver_str = table_driver
+            .clone()
+            .unwrap_or_else(|| "mysql".to_string());
         let root = table_root.clone();
         let cols = if table_columns.is_empty() {
             self.database_status
@@ -16058,29 +17206,139 @@ impl PhpPanel {
         };
 
         let context_menu = ContextMenu::build(window, cx, move |mut menu, _, _| {
-            // Group 1: New >
+            // Group 1: New > (Column, Index, Primary Key, Foreign Key)
             {
+                let pw = panel_weak.clone();
+                let c = conn.clone();
+                let d = driver_str.clone();
+                let t = t_name.clone();
+                let r = root.clone();
+                let cs = cols.clone();
                 menu = menu.submenu_with_icon("New", IconName::Plus, move |sub, _, _| {
-                    let sub = sub.item(ContextMenuEntry::new("Column").handler(|_, _| {}));
-                    let sub = sub.item(ContextMenuEntry::new("Index").handler(|_, _| {}));
-                    let sub = sub.item(ContextMenuEntry::new("Primary Key").handler(|_, _| {}));
-                    sub.item(ContextMenuEntry::new("Foreign Key").handler(|_, _| {}))
+                    let pw1 = pw.clone();
+                    let c1 = c.clone();
+                    let d1 = d.clone();
+                    let t1 = t.clone();
+                    let r1 = r.clone();
+                    let sub = sub.item(ContextMenuEntry::new("Column").handler(move |window, cx| {
+                        if let Some(panel) = pw1.upgrade() {
+                            let ws = panel.read(cx).workspace.clone();
+                            db_modals::DbActionModal::open(
+                                ws,
+                                pw1.clone(),
+                                r1.clone(),
+                                db_modals::DbModalKind::NewColumn {
+                                    connection: c1.clone(),
+                                    driver: d1.clone(),
+                                    table: t1.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }));
+                    let pw2 = pw.clone();
+                    let c2 = c.clone();
+                    let d2 = d.clone();
+                    let t2 = t.clone();
+                    let r2 = r.clone();
+                    let cs2 = cs.clone();
+                    let sub = sub.item(ContextMenuEntry::new("Index").handler(move |window, cx| {
+                        if let Some(panel) = pw2.upgrade() {
+                            let ws = panel.read(cx).workspace.clone();
+                            db_modals::DbActionModal::open(
+                                ws,
+                                pw2.clone(),
+                                r2.clone(),
+                                db_modals::DbModalKind::NewIndex {
+                                    connection: c2.clone(),
+                                    driver: d2.clone(),
+                                    table: t2.clone(),
+                                    columns: cs2.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }));
+                    let pw3 = pw.clone();
+                    let c3 = c.clone();
+                    let d3 = d.clone();
+                    let t3 = t.clone();
+                    let r3 = r.clone();
+                    let cs3 = cs.clone();
+                    let sub = sub.item(ContextMenuEntry::new("Primary Key").handler(move |window, cx| {
+                        if let Some(panel) = pw3.upgrade() {
+                            let ws = panel.read(cx).workspace.clone();
+                            db_modals::DbActionModal::open(
+                                ws,
+                                pw3.clone(),
+                                r3.clone(),
+                                db_modals::DbModalKind::NewPrimaryKey {
+                                    connection: c3.clone(),
+                                    driver: d3.clone(),
+                                    table: t3.clone(),
+                                    columns: cs3.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }));
+                    let pw4 = pw.clone();
+                    let c4 = c.clone();
+                    let d4 = d.clone();
+                    let t4 = t.clone();
+                    let r4 = r.clone();
+                    let cs4 = cs.clone();
+                    sub.item(ContextMenuEntry::new("Foreign Key").handler(move |window, cx| {
+                        if let Some(panel) = pw4.upgrade() {
+                            let ws = panel.read(cx).workspace.clone();
+                            db_modals::DbActionModal::open(
+                                ws,
+                                pw4.clone(),
+                                r4.clone(),
+                                db_modals::DbModalKind::NewForeignKey {
+                                    connection: c4.clone(),
+                                    driver: d4.clone(),
+                                    table: t4.clone(),
+                                    columns: cs4.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                 });
             }
 
             // Group 2: Modify Table… (⌘F6)
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
+                let cs = cols.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Modify Table…")
                         .shortcut("⌘F6")
-                        .handler(move |_, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("Modify Table '{t}'"));
-                                    cx.notify();
-                                });
+                                let ws = panel.read(cx).workspace.clone();
+                                db_modals::DbActionModal::open(
+                                    ws,
+                                    pw.clone(),
+                                    r.clone(),
+                                    db_modals::DbModalKind::ModifyTable {
+                                        connection: c.clone(),
+                                        driver: d.clone(),
+                                        table: t.clone(),
+                                        columns: cs.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
                             }
                         }),
                 );
@@ -16088,7 +17346,12 @@ impl PhpPanel {
 
             // Group 3: Copy/Paste >
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
+                let cs = cols.clone();
+                let pw = panel_weak.clone();
                 menu = menu.submenu("Copy/Paste", move |sub, _, _| {
                     let t1 = t.clone();
                     let sub = sub.item(
@@ -16099,11 +17362,29 @@ impl PhpPanel {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(t1.clone()));
                             }),
                     );
+                    let c2 = c.clone();
+                    let d2 = d.clone();
                     let t2 = t.clone();
+                    let r2 = r.clone();
+                    let cs2 = cs.clone();
+                    let pw2 = pw.clone();
                     sub.item(
                         ContextMenuEntry::new("Copy DDL")
-                            .handler(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("-- DDL for table {t2}\nSELECT 1;")));
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw2.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.fetch_table_ddl_and_open_or_copy(
+                                            c2.clone(),
+                                            t2.clone(),
+                                            d2.clone(),
+                                            r2.clone(),
+                                            cs2.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
                     )
                 });
@@ -16111,7 +17392,7 @@ impl PhpPanel {
 
             menu = menu.separator();
 
-            // Group 4: Edit Data (⌘↓) — EXACT PARITY WITH PHPSTORM!
+            // Group 4: Edit Data (⌘↓)
             {
                 let pw = panel_weak.clone();
                 let c = conn.clone();
@@ -16168,17 +17449,29 @@ impl PhpPanel {
 
             // Group 6: Rename… (⇧F6)
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Rename…")
                         .shortcut("⇧F6")
-                        .handler(move |_, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("Rename Table '{t}'"));
-                                    cx.notify();
-                                });
+                                let ws = panel.read(cx).workspace.clone();
+                                db_modals::DbActionModal::open(
+                                    ws,
+                                    pw.clone(),
+                                    r.clone(),
+                                    db_modals::DbModalKind::RenameTable {
+                                        connection: c.clone(),
+                                        driver: d.clone(),
+                                        table: t.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
                             }
                         }),
                 );
@@ -16186,17 +17479,27 @@ impl PhpPanel {
 
             // Group 7: Quick Documentation (F1)
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
-                let col_len = cols.len();
+                let r = root.clone();
+                let cs = cols.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Quick Documentation")
                         .shortcut("F1")
-                        .handler(move |_, cx| {
+                        .handler(move |window, cx| {
                             if let Some(panel) = pw.upgrade() {
                                 panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("Table: {t} ({col_len} columns)"));
-                                    cx.notify();
+                                    panel.open_table_quick_docs(
+                                        c.clone(),
+                                        t.clone(),
+                                        d.clone(),
+                                        r.clone(),
+                                        cs.clone(),
+                                        window,
+                                        cx,
+                                    );
                                 });
                             }
                         }),
@@ -16205,17 +17508,55 @@ impl PhpPanel {
 
             // Group 8: Navigation >
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
+                let cs = cols.clone();
+                let pw = panel_weak.clone();
                 menu = menu.submenu("Navigation", move |sub, _, _| {
+                    let c1 = c.clone();
+                    let d1 = d.clone();
                     let t1 = t.clone();
+                    let r1 = r.clone();
+                    let cs1 = cs.clone();
+                    let pw1 = pw.clone();
                     let sub = sub.item(
                         ContextMenuEntry::new("Jump to DDL")
                             .shortcut("⌘B")
-                            .handler(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("SHOW CREATE TABLE `{t1}`;")));
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw1.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.fetch_table_ddl_and_open_or_copy(
+                                            c1.clone(),
+                                            t1.clone(),
+                                            d1.clone(),
+                                            r1.clone(),
+                                            cs1.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
                     );
-                    sub.item(ContextMenuEntry::new("Select in Database Explorer").handler(|_, _| {}))
+                    let c2 = c.clone();
+                    let t2 = t.clone();
+                    let pw2 = pw.clone();
+                    sub.item(
+                        ContextMenuEntry::new("Select in Database Explorer")
+                            .handler(move |_, cx| {
+                                if let Some(panel) = pw2.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.db_expanded_schemas.insert(c2.clone());
+                                        panel.db_collapsed_tables.remove(&c2);
+                                        panel.saved_message = Some(format!("Selected table '{t2}' in '{c2}'"));
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
                 });
             }
 
@@ -16223,27 +17564,156 @@ impl PhpPanel {
 
             // Group 9: SQL Scripts >
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
+                let cs = cols.clone();
+                let pw = panel_weak.clone();
                 menu = menu.submenu("SQL Scripts", move |sub, _, _| {
+                    let c1 = c.clone();
+                    let d1 = d.clone();
                     let t1 = t.clone();
+                    let r1 = r.clone();
+                    let cs1 = cs.clone();
+                    let pw1 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new("Generate DDL to Query Console")
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw1.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.fetch_table_ddl_and_open_or_copy(
+                                            c1.clone(),
+                                            t1.clone(),
+                                            d1.clone(),
+                                            r1.clone(),
+                                            cs1.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                    let c2 = c.clone();
+                    let d2 = d.clone();
+                    let t2 = t.clone();
+                    let r2 = r.clone();
+                    let cs2 = cs.clone();
+                    let pw2 = pw.clone();
                     let sub = sub.item(
                         ContextMenuEntry::new("Generate DDL to Clipboard")
-                            .handler(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("SHOW CREATE TABLE `{t1}`;")));
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw2.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.fetch_table_ddl_and_open_or_copy(
+                                            c2.clone(),
+                                            t2.clone(),
+                                            d2.clone(),
+                                            r2.clone(),
+                                            cs2.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
                             }),
                     );
-                    let t2 = t.clone();
-                    let sub = sub.item(
-                        ContextMenuEntry::new("Select Script")
-                            .handler(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("SELECT * FROM `{t2}` LIMIT 50;")));
-                            }),
-                    );
+                    let c3 = c.clone();
+                    let d3 = d.clone();
                     let t3 = t.clone();
-                    sub.item(
-                        ContextMenuEntry::new("Insert Script")
-                            .handler(move |_, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("INSERT INTO `{t3}` () VALUES ();")));
+                    let pw3 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new("Select Script (Open in Console)")
+                            .handler(move |window, cx| {
+                                let q = db_modals::sql_quote_ident(&d3, &t3);
+                                let sql = format!("SELECT * FROM {q} LIMIT 100;");
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(sql.clone()));
+                                if let Some(panel) = pw3.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.open_sql_form_with_query(c3.clone(), sql, window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                    let c4 = c.clone();
+                    let d4 = d.clone();
+                    let t4 = t.clone();
+                    let cs4 = cs.clone();
+                    let pw4 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new("Insert Script (Open in Console)")
+                            .handler(move |window, cx| {
+                                let q = db_modals::sql_quote_ident(&d4, &t4);
+                                let col_names: Vec<String> = cs4
+                                    .iter()
+                                    .map(|col| db_modals::sql_quote_ident(&d4, &col.name))
+                                    .collect();
+                                let placeholders: Vec<&str> =
+                                    col_names.iter().map(|_| "NULL").collect();
+                                let sql = if col_names.is_empty() {
+                                    format!("INSERT INTO {q} () VALUES ();")
+                                } else {
+                                    format!(
+                                        "INSERT INTO {q} ({}) VALUES ({});",
+                                        col_names.join(", "),
+                                        placeholders.join(", ")
+                                    )
+                                };
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(sql.clone()));
+                                if let Some(panel) = pw4.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.open_sql_form_with_query(c4.clone(), sql, window, cx);
+                                    });
+                                }
+                            }),
+                    );
+                    let c5 = c.clone();
+                    let d5 = d.clone();
+                    let t5 = t.clone();
+                    let r5 = r.clone();
+                    let pw5 = pw.clone();
+                    sub.separator().item(
+                        ContextMenuEntry::new("Truncate Table…")
+                            .icon(IconName::Trash)
+                            .icon_color(Color::Warning)
+                            .handler(move |window, cx| {
+                                let sql = db_modals::build_truncate_table_sql(&d5, &t5);
+                                let prompt = window.prompt(
+                                    gpui::PromptLevel::Warning,
+                                    &format!("Truncate table '{t5}'?"),
+                                    Some(&format!("This removes all rows from '{t5}':\n{sql}")),
+                                    &["Truncate", "Cancel"],
+                                    cx,
+                                );
+                                let pw = pw5.clone();
+                                let c = c5.clone();
+                                let t = t5.clone();
+                                let r = r5.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        if prompt.await.ok() != Some(0) {
+                                            return;
+                                        }
+                                        cx.update(|_w, cx| {
+                                            if let Some(panel) = pw.upgrade() {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.execute_db_ddl(
+                                                        c,
+                                                        r,
+                                                        sql,
+                                                        format!("Truncated table '{t}'"),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .ok();
+                                    })
+                                    .detach();
                             }),
                     )
                 });
@@ -16251,11 +17721,79 @@ impl PhpPanel {
 
             // Group 10: Import/Export >
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
+                let pw = panel_weak.clone();
                 menu = menu.submenu("Import/Export", move |sub, _, _| {
+                    let c1 = c.clone();
+                    let d1 = d.clone();
                     let t1 = t.clone();
-                    let sub = sub.item(ContextMenuEntry::new(format!("Export Data from `{t1}` to File…")).handler(|_, _| {}));
-                    sub.item(ContextMenuEntry::new(format!("Import Data into `{t1}` from File…")).handler(|_, _| {}))
+                    let r1 = r.clone();
+                    let pw1 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new(format!("Export `{t1}` to CSV File…"))
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw1.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.export_table_to_file(
+                                            c1.clone(),
+                                            t1.clone(),
+                                            d1.clone(),
+                                            r1.clone(),
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                    let c2 = c.clone();
+                    let d2 = d.clone();
+                    let t2 = t.clone();
+                    let r2 = r.clone();
+                    let pw2 = pw.clone();
+                    let sub = sub.item(
+                        ContextMenuEntry::new(format!("Export `{t2}` to SQL File…"))
+                            .handler(move |window, cx| {
+                                if let Some(panel) = pw2.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.export_table_to_file(
+                                            c2.clone(),
+                                            t2.clone(),
+                                            d2.clone(),
+                                            r2.clone(),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                    let c3 = c.clone();
+                    let d3 = d.clone();
+                    let t3 = t.clone();
+                    let r3 = r.clone();
+                    let pw3 = pw.clone();
+                    sub.item(
+                        ContextMenuEntry::new(format!("Import Data into `{t3}` from File (.csv / .sql)…"))
+                            .handler(move |_, cx| {
+                                if let Some(panel) = pw3.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.import_data_into_table(
+                                            c3.clone(),
+                                            Some(t3.clone()),
+                                            d3.clone(),
+                                            r3.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    )
                 });
             }
 
@@ -16283,22 +17821,53 @@ impl PhpPanel {
 
             menu = menu.separator();
 
-            // Group 12: Drop… (⌦)
+            // Group 12: Drop… (⌦) — REAL confirmation dialog + DROP TABLE!
             {
+                let c = conn.clone();
+                let d = driver_str.clone();
                 let t = t_name.clone();
+                let r = root.clone();
                 let pw = panel_weak.clone();
                 menu = menu.item(
                     ContextMenuEntry::new("Drop…")
                         .icon(IconName::Trash)
                         .icon_color(Color::Error)
                         .shortcut("⌦")
-                        .handler(move |_, cx| {
-                            if let Some(panel) = pw.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("DROP TABLE `{t}` (requires confirmation)"));
-                                    cx.notify();
-                                });
-                            }
+                        .handler(move |window, cx| {
+                            let sql = db_modals::build_drop_table_sql(&d, &t);
+                            let prompt = window.prompt(
+                                gpui::PromptLevel::Warning,
+                                &format!("Drop table '{t}'?"),
+                                Some(&format!("This will permanently execute:\n{sql}")),
+                                &["Drop Table", "Cancel"],
+                                cx,
+                            );
+                            let pw = pw.clone();
+                            let c = c.clone();
+                            let t = t.clone();
+                            let r = r.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    if prompt.await.ok() != Some(0) {
+                                        return;
+                                    }
+                                    cx.update(|_w, cx| {
+                                        if let Some(panel) = pw.upgrade() {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.execute_db_ddl(
+                                                    c,
+                                                    r,
+                                                    sql,
+                                                    format!("Dropped table '{t}'"),
+                                                    false,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .ok();
+                                })
+                                .detach();
                         }),
                 );
             }
