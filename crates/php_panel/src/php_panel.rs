@@ -4743,7 +4743,7 @@ pub fn trigger_auto_upload_on_save(abs_path: PathBuf, workspace: Option<WeakEnti
             return;
         }
         let shared = cx.global::<DeployShared>();
-        let Some(active_name) = shared.active.clone().or_else(|| shared.servers.first().cloned()) else {
+        let Some(active_name) = shared.active.clone() else {
             return;
         };
         if !shared.auto_upload {
@@ -13812,16 +13812,7 @@ impl PhpPanel {
                     None
                 }
                 .or_else(|| config.get("active").and_then(Value::as_str).map(str::to_string))
-                .or_else(|| config.get("default").and_then(Value::as_str).map(str::to_string))
-                .or_else(|| {
-                    config
-                        .get("servers")
-                        .and_then(Value::as_array)
-                        .and_then(|arr| arr.first())
-                        .and_then(|s| s.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
+                .or_else(|| config.get("default").and_then(Value::as_str).map(str::to_string));
 
                 let Some(active_name) = active_name else {
                     return;
@@ -14334,8 +14325,7 @@ impl PhpPanel {
 
                 let server = action.server.clone().or_else(|| {
                     if cx.has_global::<DeployShared>() {
-                        let shared = cx.global::<DeployShared>();
-                        shared.active.clone().or_else(|| shared.servers.first().cloned())
+                        cx.global::<DeployShared>().active.clone()
                     } else {
                         None
                     }
@@ -14399,8 +14389,7 @@ impl PhpPanel {
 
                 let server_name = action.server.clone().or_else(|| {
                     if cx.has_global::<DeployShared>() {
-                        let shared = cx.global::<DeployShared>();
-                        shared.active.clone().or_else(|| shared.servers.first().cloned())
+                        cx.global::<DeployShared>().active.clone()
                     } else {
                         None
                     }
@@ -14773,7 +14762,6 @@ impl PhpPanel {
             .active_server
             .as_deref()
             .and_then(|name| self.remote_servers.iter().find(|s| s.name == name))
-            .or_else(|| self.remote_servers.first())
             .map(|s| s.upload_on_save)
             .unwrap_or(false);
 
@@ -19551,6 +19539,7 @@ impl PhpPanel {
     fn clear_active_server(&mut self, cx: &mut Context<Self>) {
         self.server_menu_open = false;
         let servers = self.remote_servers.clone();
+        let names = servers.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
         let root = self.worktree_root(cx);
         self.remote_entries.clear();
         self.remote_dir_entries.clear();
@@ -19558,10 +19547,19 @@ impl PhpPanel {
         self.remote_expanded_paths.clear();
         self.remote_current_path.clear();
         self.remote_selected_file = None;
-        if let Some(root) = root {
-            let _ = save_deploy_config(&root, &servers, None);
+        if let Some(root) = root.as_ref() {
+            let _ = save_deploy_config(root, &servers, None);
         }
         self.active_server = None;
+        cx.set_global(DeployShared {
+            servers: names,
+            active: None,
+            auto_upload: false,
+            panel: Some(cx.weak_entity()),
+            root,
+        });
+        set_deploy_transfer_finished(true, "Deployment server disconnected".to_string(), cx);
+        request_reload_menus(cx);
         cx.notify();
     }
 
@@ -19655,7 +19653,6 @@ impl PhpPanel {
             .active_server
             .as_deref()
             .and_then(|name| self.remote_servers.iter().find(|s| s.name == name))
-            .or_else(|| self.remote_servers.first())
             .map(|s| s.upload_on_save)
             .unwrap_or(false);
         cx.set_global(DeployShared {
@@ -20288,7 +20285,6 @@ fn resolve_active_server(
     active
         .filter(|name| known(name))
         .or_else(|| default.filter(|name| known(name)))
-        .or_else(|| names.first().cloned())
 }
 
 fn persist_active_server(
@@ -20433,6 +20429,7 @@ fn save_deploy_config(
         }
         None => {
             config.remove("active");
+            config.remove("default");
         }
     }
     write_config_object(&path, &config)
@@ -29711,12 +29708,12 @@ impl Render for DeployServerIndicator {
                 if shared.servers.is_empty() {
                     return div().into_any_element();
                 }
-                let active = shared
-                    .active
+                let active = shared.active.clone();
+                let active_name = active
                     .clone()
-                    .or_else(|| shared.servers.first().cloned());
-                let active_name = active.unwrap_or_else(|| "no server".to_string());
-                let auto_suffix = if shared.auto_upload { " (auto)" } else { "" };
+                    .unwrap_or_else(|| "no server".to_string());
+                let auto_enabled = active.is_some() && shared.auto_upload;
+                let auto_suffix = if auto_enabled { " (auto)" } else { "" };
 
                 let trigger = Button::new(
                     "deploy-server-indicator",
@@ -29725,14 +29722,18 @@ impl Render for DeployServerIndicator {
                 .size(ButtonSize::Compact)
                 .label_size(LabelSize::Custom(PANEL_TEXT_REMS))
                 .start_icon(
-                    Icon::new(if shared.auto_upload { IconName::CloudDownload } else { IconName::Server })
+                    Icon::new(if auto_enabled { IconName::CloudDownload } else { IconName::Server })
                         .size(IconSize::XSmall)
-                        .color(if shared.auto_upload { Color::Accent } else { Color::Muted }),
+                        .color(if auto_enabled { Color::Accent } else { Color::Muted }),
                 )
-                .tooltip(Tooltip::text(format!(
-                    "Deployment server: {active_name} (Auto-upload: {})\nClick to switch server or actions",
-                    if shared.auto_upload { "ENABLED" } else { "DISABLED" }
-                )));
+                .tooltip(Tooltip::text(if active.is_some() {
+                    format!(
+                        "Deployment server: {active_name} (Auto-upload: {})\nClick to switch server or actions",
+                        if auto_enabled { "ENABLED" } else { "DISABLED" }
+                    )
+                } else {
+                    "No default deployment server selected\nClick to choose a server".to_string()
+                }));
 
                 PopoverMenu::new("deploy-server-menu")
                     .trigger(trigger)
@@ -29804,7 +29805,7 @@ impl Render for DeployServerIndicator {
                             }
 
                             // Toggle Automatic Upload directly from status bar popup
-                            let auto_label = if is_auto_upload {
+                            let auto_label = if active.is_some() && is_auto_upload {
                                 "✓ Automatic Upload (always)"
                             } else {
                                 "   Automatic Upload (always)"
@@ -29812,6 +29813,7 @@ impl Render for DeployServerIndicator {
                             menu = menu.item(
                                 ContextMenuEntry::new(auto_label)
                                     .icon(IconName::CloudDownload)
+                                    .disabled(active.is_none())
                                     .handler(move |window, cx| {
                                         window.dispatch_action(Box::new(ToggleAutomaticUpload), cx);
                                     }),
@@ -29831,9 +29833,13 @@ impl Render for DeployServerIndicator {
                                 menu = menu.item(entry);
                             }
                             menu = menu.separator();
-                            menu = menu.entry("<no default server>", None, move |_window, cx| {
-                                set_active_deployment_server(None, cx);
-                            });
+                            menu = menu.item(
+                                ui::ContextMenuEntry::new("<no default server>")
+                                    .toggleable(ui::IconPosition::Start, active.is_none())
+                                    .handler(move |_window, cx| {
+                                        set_active_deployment_server(None, cx);
+                                    }),
+                            );
 
                             if let Some(root) = root.clone() {
                                 menu = menu.separator();
@@ -30757,7 +30763,7 @@ mod tests {
     }
 
     #[test]
-    fn active_server_resolution_prefers_active_then_default_then_first() {
+    fn active_server_resolution_prefers_active_then_default_and_respects_none() {
         let names = vec!["local".to_string(), "sftp".to_string()];
         assert_eq!(
             resolve_active_server(Some("sftp".to_string()), Some("local".to_string()), &names),
@@ -30771,10 +30777,7 @@ mod tests {
             ),
             Some("sftp".to_string())
         );
-        assert_eq!(
-            resolve_active_server(None, None, &names),
-            Some("local".to_string())
-        );
+        assert_eq!(resolve_active_server(None, None, &names), None);
         assert_eq!(resolve_active_server(None, None, &[]), None);
     }
 
@@ -31039,7 +31042,7 @@ mod tests {
         save_deploy_config(&root, &reparsed, None).expect("clear active");
         let cleared = read_json(&zed.join("deploy.json")).expect("read config");
         assert!(cleared.get("active").is_none());
-        assert_eq!(cleared["default"], json!("local"));
+        assert!(cleared.get("default").is_none());
 
         std::fs::remove_dir_all(&root).expect("clean temporary project root");
     }
