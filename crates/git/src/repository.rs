@@ -2518,7 +2518,7 @@ impl GitRepository for RealGitRepository {
                 if create {
                     git_binary.run(&["checkout", "-b", &branch_name]).await?;
                 } else {
-                    git_binary.run(&["checkout", &branch_name]).await?;
+                    git_binary.run(&["switch", &branch_name]).await?;
                 }
                 anyhow::Ok(())
             })

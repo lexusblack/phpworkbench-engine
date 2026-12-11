@@ -2267,8 +2267,13 @@ impl GitLogPanel {
                                 }
                                 if let Some(p) = pw.upgrade() {
                                     p.update(cx, |p, cx| {
+                                        let target_ref = match kind {
+                                            RefKind::Local => format!("refs/heads/{name}"),
+                                            RefKind::Remote => format!("refs/remotes/{name}"),
+                                            RefKind::Tag => format!("refs/tags/{name}"),
+                                        };
                                         p.run_git_log_action(
-                                            vec!["rebase".into(), name.clone()],
+                                            vec!["rebase".into(), target_ref],
                                             format!("Rebased '{cur}' onto '{name}'"),
                                             "Rebase",
                                             window,
@@ -2295,8 +2300,13 @@ impl GitLogPanel {
                                 }
                                 if let Some(p) = pw.upgrade() {
                                     p.update(cx, |p, cx| {
+                                        let target_ref = match kind {
+                                            RefKind::Local => format!("refs/heads/{name}"),
+                                            RefKind::Remote => format!("refs/remotes/{name}"),
+                                            RefKind::Tag => format!("refs/tags/{name}"),
+                                        };
                                         p.run_git_log_action(
-                                            vec!["merge".into(), name.clone()],
+                                            vec!["merge".into(), target_ref],
                                             format!("Merged '{name}' into '{cur}'"),
                                             "Merge",
                                             window,
@@ -2580,7 +2590,7 @@ impl GitLogPanel {
                                                             "push".into(),
                                                             remote.to_string(),
                                                             "--delete".into(),
-                                                            branch.to_string(),
+                                                            format!("refs/heads/{branch}"),
                                                         ],
                                                         format!("Deleted remote branch '{name}'"),
                                                         "Delete Remote Branch",

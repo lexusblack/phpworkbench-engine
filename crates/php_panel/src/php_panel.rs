@@ -1499,7 +1499,7 @@ impl DeploymentDialog {
             })
             .collect();
         let content = deploy_temp_config_content(&entries, &server.name);
-        let picker_path = self.root.join(".zed/deploy.picker.json");
+        let picker_path = ephemeral_helper_config_path(&self.root, "deploy.picker.json");
         if let Err(error) = std::fs::create_dir_all(
             picker_path.parent().expect("picker config parent"),
         )
@@ -1802,12 +1802,15 @@ impl DeploymentDialog {
         let configs = load_ssh_configs(&self.root);
         let _ = resolve_ssh_into(&mut entry, &configs);
         let content = deploy_temp_config_content(&[entry], &name);
-        let autodetect_path = root.join(".zed/deploy.autodetect.json");
-        if std::fs::write(
-            &autodetect_path,
-            serde_json::to_string(&content).expect("serialize autodetect config"),
-        )
-        .is_err()
+        let autodetect_path = ephemeral_helper_config_path(&root, "deploy.autodetect.json");
+        if std::fs::create_dir_all(autodetect_path.parent().expect("autodetect parent"))
+            .and_then(|_| {
+                std::fs::write(
+                    &autodetect_path,
+                    serde_json::to_string(&content).expect("serialize autodetect config"),
+                )
+            })
+            .is_err()
         {
             self.autodetect_status =
                 Some(("cannot write autodetect config".to_string(), Color::Error));
@@ -1820,12 +1823,14 @@ impl DeploymentDialog {
             command
                 .arg("autodetect")
                 .arg("--config")
-                .arg(autodetect_path)
+                .arg(&autodetect_path)
                 .arg("--name")
                 .arg(&name)
                 .arg("--json")
                 .current_dir(&root);
-            command.output().await
+            let out = command.output().await;
+            let _ = std::fs::remove_file(&autodetect_path);
+            out
         });
 
         cx.spawn_in(window, async move |weak, cx| {
@@ -1909,7 +1914,7 @@ impl DeploymentDialog {
             })
             .collect::<Vec<_>>();
         let content = deploy_temp_config_content(&entries, &active.name);
-        let validate_path = self.root.join(".zed/deploy.validate.json");
+        let validate_path = ephemeral_helper_config_path(&self.root, "deploy.validate.json");
         let written =
             std::fs::create_dir_all(validate_path.parent().expect("validate config parent"))
                 .and_then(|_| {
@@ -1934,7 +1939,9 @@ impl DeploymentDialog {
                 .arg(&validate_path)
                 .arg("--json")
                 .current_dir(&root);
-            command.output().await
+            let out = command.output().await;
+            let _ = std::fs::remove_file(&validate_path);
+            out
         });
 
         cx.spawn(async move |_, cx| {
@@ -1975,7 +1982,7 @@ impl DeploymentDialog {
             return;
         }
         let content = deploy_temp_config_content(&[entry], &server.name);
-        let test_path = self.root.join(".zed/deploy.test.json");
+        let test_path = ephemeral_helper_config_path(&self.root, "deploy.test.json");
         if let Err(error) = std::fs::create_dir_all(test_path.parent().expect("test config parent"))
             .and_then(|_| {
                 std::fs::write(
@@ -2006,7 +2013,9 @@ impl DeploymentDialog {
                 .arg(".")
                 .arg("--json")
                 .current_dir(&root);
-            command_result(command.output().await, "connection failed")
+            let res = command_result(command.output().await, "connection failed");
+            let _ = std::fs::remove_file(&test_path);
+            res
         });
 
         cx.spawn(async move |_, cx| {
@@ -7018,6 +7027,20 @@ fn data_source_test_config(source: &DataSource) -> Value {
     serde_json::json!({ "connections": [Value::Object(entry)] })
 }
 
+/// Returns an ephemeral temp-file path outside the user's Git workspace so
+/// `Test Connection`, `Validate`, `Autodetect`, and `Browse Remote` never leave
+/// untracked `.zed/*.test.json` files in `git status`.
+fn ephemeral_helper_config_path(root: &Path, filename: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut hasher);
+    let key = format!("{:016x}", hasher.finish());
+    std::env::temp_dir()
+        .join("phpworkbench-tmp")
+        .join(key)
+        .join(filename)
+}
+
 fn databases_config_path(root: &Path) -> PathBuf {
     let pw = root.join(".phpworkbench/databases.json");
     if pw.is_file() {
@@ -9128,9 +9151,16 @@ impl DataSourcesDialog {
             return;
         };
         self.apply_editors(cx);
-        let Some(source) = self.sources.get(selected).cloned() else {
-            return;
+        let mut source = match self.sources.get(selected).cloned() {
+            Some(source) => source,
+            None => return,
         };
+        if source.driver == "sqlite" {
+            let db_path = source.database.trim();
+            if !db_path.is_empty() && !Path::new(db_path).is_absolute() {
+                source.database = self.root.join(db_path).to_string_lossy().to_string();
+            }
+        }
         let mut content = data_source_test_config(&source);
         let configs = load_ssh_configs(&self.root);
         if let Some(connections) = content.get_mut("connections").and_then(Value::as_array_mut) {
@@ -9142,7 +9172,7 @@ impl DataSourcesDialog {
                 }
             }
         }
-        let test_path = self.root.join(".zed/.datasources.test.json");
+        let test_path = ephemeral_helper_config_path(&self.root, "datasources.test.json");
         if let Err(error) = std::fs::create_dir_all(test_path.parent().expect("test config parent"))
             .and_then(|_| {
                 std::fs::write(
@@ -9169,7 +9199,9 @@ impl DataSourcesDialog {
                 .arg(&test_path)
                 .arg("--json")
                 .current_dir(&root);
-            command.output().await.map_err(|error| error.to_string())
+            let out = command.output().await.map_err(|error| error.to_string());
+            let _ = std::fs::remove_file(&test_path);
+            out
         });
 
         cx.spawn(async move |_, cx| {
@@ -10657,7 +10689,7 @@ impl RootPickerDialog {
             let output = std::process::Command::new(resolve_helper_tool("php-deploy"))
                 .arg("ls")
                 .arg("--config")
-                .arg(root.join(".zed/deploy.picker.json"))
+                .arg(ephemeral_helper_config_path(&root, "deploy.picker.json"))
                 .arg("--server")
                 .arg(&server)
                 .arg("--path")
