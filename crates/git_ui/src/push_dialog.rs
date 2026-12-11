@@ -145,22 +145,30 @@ fn probe_git_push_context(work_dir: &Path) -> GitPushProbe {
     }
 
     // 5. Fallback outgoing commit log (handles unborn/just-committed repos before git_store refreshes).
+    // For a brand new branch without upstream, prefer `HEAD --not --remotes` so we show only
+    // new outgoing commits (like PhpStorm) instead of the entire repository history.
     if probe.branch.is_some() {
-        let range = if probe.upstream_remote.is_some() && probe.upstream_branch.is_some() {
-            "@{u}..HEAD".to_string()
-        } else {
-            "HEAD".to_string()
-        };
-        if let Ok(out) = git_non_interactive_command(work_dir)
-            .args([
-                "log",
-                &range,
-                "-n",
-                "100",
-                "--format=%H%x1f%s%x1f%ct%x1f%an%x1f%P",
-            ])
-            .output()
-        {
+        let log_args: Vec<&str> =
+            if probe.upstream_remote.is_some() && probe.upstream_branch.is_some() {
+                vec![
+                    "log",
+                    "@{u}..HEAD",
+                    "-n",
+                    "100",
+                    "--format=%H%x1f%s%x1f%ct%x1f%an%x1f%P",
+                ]
+            } else {
+                vec![
+                    "log",
+                    "HEAD",
+                    "--not",
+                    "--remotes",
+                    "-n",
+                    "100",
+                    "--format=%H%x1f%s%x1f%ct%x1f%an%x1f%P",
+                ]
+            };
+        if let Ok(out) = git_non_interactive_command(work_dir).args(&log_args).output() {
             if out.status.success() {
                 probe.fallback_commits =
                     parse_git_log_commits(&String::from_utf8_lossy(&out.stdout));
@@ -713,12 +721,17 @@ impl PushDialog {
             let output = cx
                 .background_executor()
                 .spawn(async move {
+                    let branch_ref = if branch.starts_with("refs/") {
+                        branch
+                    } else {
+                        format!("refs/heads/{branch}")
+                    };
                     std::process::Command::new("git")
                         .current_dir(&work_dir)
                         .args([
                             "pull",
                             &remote,
-                            &branch,
+                            &branch_ref,
                             "--no-rebase",
                             "--allow-unrelated-histories",
                             "--no-edit",
@@ -786,9 +799,14 @@ impl PushDialog {
             let output = cx
                 .background_executor()
                 .spawn(async move {
+                    let branch_ref = if branch.starts_with("refs/") {
+                        branch
+                    } else {
+                        format!("refs/heads/{branch}")
+                    };
                     std::process::Command::new("git")
                         .current_dir(&work_dir)
-                        .args(["pull", &remote, &branch, "--rebase"])
+                        .args(["pull", &remote, &branch_ref, "--rebase"])
                         .output()
                 })
                 .await;
@@ -1202,11 +1220,11 @@ impl Render for PushDialog {
                     }),
             )
             .when_some(self.state.error().map(ToOwned::to_owned), |this, error| {
-                let is_rejected = error.contains("[rejected]")
+                let is_rejected = (error.contains("[rejected]")
                     || error.contains("fetch first")
                     || error.contains("non-fast-forward")
-                    || error.contains("Updates were rejected")
-                    || error.contains("failed to push some refs");
+                    || error.contains("Updates were rejected"))
+                    && !error.contains("matches more than one");
 
                 this.child(
                     v_flex()

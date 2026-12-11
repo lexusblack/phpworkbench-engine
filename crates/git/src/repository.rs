@@ -2536,7 +2536,7 @@ impl GitRepository for RealGitRepository {
                     .await
                     .is_ok()
                 {
-                    git_binary.run(&["checkout", &name]).await?;
+                    git_binary.run(&["switch", &name]).await?;
                     return anyhow::Ok(());
                 }
 
@@ -2570,7 +2570,7 @@ impl GitRepository for RealGitRepository {
                             .await?;
                     }
 
-                    git_binary.run(&["checkout", branch_name]).await?;
+                    git_binary.run(&["switch", branch_name]).await?;
                     return anyhow::Ok(());
                 }
 
@@ -3046,6 +3046,18 @@ impl GitRepository for RealGitRepository {
                 executor.clone(),
                 is_trusted,
             );
+            let qualify_branch_ref = |name: &str| -> String {
+                if name.starts_with("refs/") || name == "HEAD" {
+                    name.to_string()
+                } else {
+                    format!("refs/heads/{name}")
+                }
+            };
+            let refspec = format!(
+                "{}:{}",
+                qualify_branch_ref(&branch_name),
+                qualify_branch_ref(&remote_branch_name)
+            );
             let mut command = git.build_command(&["push"]);
             command
                 .envs(env.iter())
@@ -3054,7 +3066,7 @@ impl GitRepository for RealGitRepository {
                     PushOptions::Force => "--force-with-lease",
                 }))
                 .arg(remote_name)
-                .arg(format!("{}:{}", branch_name, remote_branch_name))
+                .arg(refspec)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -3096,9 +3108,17 @@ impl GitRepository for RealGitRepository {
                 command.arg("--rebase");
             }
 
+            let qualified_branch = branch_name.map(|name| {
+                if name.starts_with("refs/") || name == "HEAD" {
+                    name
+                } else {
+                    format!("refs/heads/{name}")
+                }
+            });
+
             command
                 .arg(remote_name)
-                .args(branch_name)
+                .args(qualified_branch)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
 

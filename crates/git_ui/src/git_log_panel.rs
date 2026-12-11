@@ -2073,9 +2073,13 @@ impl GitLogPanel {
                             if let Some(p) = pw.upgrade() {
                                 p.update(cx, |p, cx| {
                                     let (args, msg) = match kind {
-                                        RefKind::Local | RefKind::Tag => (
-                                            vec!["checkout".into(), name.clone()],
+                                        RefKind::Local => (
+                                            vec!["switch".into(), name.clone()],
                                             format!("Checked out '{name}'"),
+                                        ),
+                                        RefKind::Tag => (
+                                            vec!["checkout".into(), format!("refs/tags/{name}")],
+                                            format!("Checked out tag '{name}'"),
                                         ),
                                         RefKind::Remote => {
                                             let short = name
@@ -2084,7 +2088,7 @@ impl GitLogPanel {
                                                 .unwrap_or_else(|| name.clone());
                                             if local_names.contains(&short) {
                                                 (
-                                                    vec!["checkout".into(), short.clone()],
+                                                    vec!["switch".into(), short.clone()],
                                                     format!("Checked out '{short}'"),
                                                 )
                                             } else {
@@ -2092,7 +2096,7 @@ impl GitLogPanel {
                                                     vec![
                                                         "checkout".into(),
                                                         "--track".into(),
-                                                        name.clone(),
+                                                        format!("refs/remotes/{name}"),
                                                     ],
                                                     format!("Checked out tracking branch '{short}'"),
                                                 )
@@ -2154,8 +2158,8 @@ impl GitLogPanel {
                                     p.update(cx, |p, cx| {
                                         p.run_git_log_chain(
                                             vec![
-                                                vec!["checkout".into(), name.clone()],
-                                                vec!["rebase".into(), cur.clone()],
+                                                vec!["switch".into(), name.clone()],
+                                                vec!["rebase".into(), format!("refs/heads/{cur}")],
                                             ],
                                             format!("Checked out '{name}' and rebased onto '{cur}'"),
                                             "Checkout and Rebase",
@@ -2184,7 +2188,7 @@ impl GitLogPanel {
                                     p.update(cx, |p, cx| {
                                         p.run_git_log_chain(
                                             vec![
-                                                vec!["checkout".into(), name.clone()],
+                                                vec!["switch".into(), name.clone()],
                                                 vec!["pull".into()],
                                             ],
                                             format!("Checked out and updated '{name}'"),
@@ -2324,7 +2328,7 @@ impl GitLogPanel {
                                                     "pull".into(),
                                                     "--no-rebase".into(),
                                                     r1.clone(),
-                                                    rb1.clone(),
+                                                    format!("refs/heads/{rb1}"),
                                                 ]],
                                                 format!("Pulled '{r1}/{rb1}' into '{cur1}' (merge)"),
                                                 "Pull (Merge)",
@@ -2347,7 +2351,7 @@ impl GitLogPanel {
                                                     "pull".into(),
                                                     "--rebase".into(),
                                                     remote.clone(),
-                                                    remote_branch.clone(),
+                                                    format!("refs/heads/{remote_branch}"),
                                                 ]],
                                                 format!(
                                                     "Pulled '{remote}/{remote_branch}' into '{cur}' (rebase)"
@@ -2431,7 +2435,7 @@ impl GitLogPanel {
                                                 vec![
                                                     "fetch".into(),
                                                     remote.to_string(),
-                                                    format!("{remote_branch}:{name}"),
+                                                    format!("refs/heads/{remote_branch}:refs/heads/{name}"),
                                                 ],
                                                 format!("Updated '{name}' from '{up_ref}'"),
                                                 "Update Branch",
@@ -2471,7 +2475,7 @@ impl GitLogPanel {
                                             "push".into(),
                                             "-u".into(),
                                             remote.clone(),
-                                            name.clone(),
+                                            format!("refs/heads/{name}:refs/heads/{name}"),
                                         ],
                                         format!("Pushed '{name}' to '{remote}'"),
                                         "Push Branch",
