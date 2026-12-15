@@ -6999,6 +6999,7 @@ dependencies = [
  "git",
  "git_ui_core",
  "gpui",
+ "imara-diff",
  "indoc",
  "itertools 0.14.0",
  "language",

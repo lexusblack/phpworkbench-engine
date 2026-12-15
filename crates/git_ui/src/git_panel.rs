@@ -3022,6 +3022,30 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(selected_index) = self.selected_entry {
+            if let Some(entry) = self
+                .entries
+                .get(selected_index)
+                .and_then(|e| e.status_entry())
+            {
+                if entry.status.is_conflicted() {
+                    if let Some(repo) = self.active_repository.clone() {
+                        let work_dir = repo.read(cx).work_directory_abs_path.to_path_buf();
+                        let rel_path = entry.repo_path.as_unix_str().to_string();
+                        crate::merge_revisions_window::MergeRevisionsWindow::open(
+                            work_dir,
+                            rel_path,
+                            self.workspace.clone(),
+                            Some(repo),
+                            None,
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
         let entry_primary_click_action =
             GitPanelSettings::get_global(cx).entry_primary_click_action;
         let action = match (entry_primary_click_action, secondary) {

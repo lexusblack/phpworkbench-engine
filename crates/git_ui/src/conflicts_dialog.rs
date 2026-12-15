@@ -12,7 +12,7 @@ use ui::{
     IconButton, IconName, IconSize, Label, LabelSize, TintColor, Tooltip,
     h_flex, v_flex, prelude::*,
 };
-use workspace::{ModalView, OpenOptions, Workspace};
+use workspace::{ModalView, Workspace};
 use zed_actions::agent::ResolveConflictedFilesWithAgent;
 
 actions!(git_conflicts, [ResolveConflicts]);
@@ -343,24 +343,19 @@ impl ConflictsDialog {
         }).detach();
     }
 
-    pub fn merge_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn merge_selected(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.selected_index else { return };
         let Some(file) = self.files.get(ix).cloned() else { return };
         let Some(dir) = self.work_dir.clone() else { return };
-        let abs_path = dir.join(&file.rel_path);
 
-        let workspace = self.workspace.clone();
-
-        // Close the dialog and open the file in the workspace editor
-        cx.emit(DismissEvent);
-
-        workspace
-            .update(cx, |workspace, cx| {
-                workspace
-                    .open_abs_path(abs_path, OpenOptions::default(), window, cx)
-                    .detach_and_log_err(cx);
-            })
-            .ok();
+        crate::merge_revisions_window::MergeRevisionsWindow::open(
+            dir,
+            file.rel_path,
+            self.workspace.clone(),
+            self.repository.clone(),
+            Some(cx.weak_entity()),
+            cx,
+        );
     }
 
     pub fn resolve_with_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -639,7 +634,7 @@ impl Render for ConflictsDialog {
                                     .full_width()
                                     .disabled(!has_selection || self.loading)
                                     .start_icon(Some(Icon::new(IconName::Pencil)))
-                                    .tooltip(Tooltip::text("Switch to in-editor hunk-by-hunk resolution"))
+                                    .tooltip(Tooltip::text("Open 3-way Merge Revisions window (Left | Result | Right)"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.merge_selected(window, cx);
                                     })),
@@ -702,7 +697,7 @@ impl Render for ConflictsDialog {
                                     .color(Color::Muted),
                             )
                             .child(
-                                Label::new("Tip: Click 'Merge…' to switch to in-editor resolution, or resolve whole files with 'Accept Yours / Theirs'.")
+                                Label::new("Tip: Double-click a file or click 'Merge…' to open the 3-way Merge Revisions window.")
                                     .size(LabelSize::XSmall)
                                     .color(Color::Muted),
                             ),

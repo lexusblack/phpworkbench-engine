@@ -4507,10 +4507,11 @@ impl Editor {
             "Set Breakpoint"
         };
 
-        let git_blame_msg = if self.show_git_blame_gutter {
+        let git_blame_enabled = self.show_git_blame_gutter;
+        let git_blame_msg = if git_blame_enabled {
             "Close Git Blame"
         } else {
-            "Open Git Blame"
+            "Annotate with Git Blame"
         };
 
         let bookmark = self.bookmark_at_row(row, window, cx);
@@ -4521,6 +4522,28 @@ impl Editor {
             "Add Bookmark"
         };
         let has_bookmark = bookmark.as_ref().is_some();
+        let mnemonic_bookmark_msg = if has_bookmark {
+            "Edit Bookmark…"
+        } else {
+            "Add Mnemonic Bookmark…"
+        };
+
+        let soft_wrap_enabled = !matches!(self.soft_wrap_mode(cx), SoftWrap::None);
+        let line_numbers_enabled = self.line_numbers_enabled(cx);
+        let indent_guides_enabled = self.should_show_indent_guides().unwrap_or_else(|| {
+            self.buffer
+                .read(cx)
+                .language_settings(cx)
+                .indent_guides
+                .enabled
+        });
+        let inlay_hints_enabled = self.inlay_hints_enabled();
+        let git_diff_gutter_enabled = self.show_git_diff_gutter.unwrap_or_else(|| {
+            matches!(
+                ProjectSettings::get_global(cx).git.git_gutter,
+                GitGutterSetting::TrackedFiles
+            )
+        });
 
         let clear_runnable_task_status = self
             .runnable_task_key_for_display_row(display_row, window, cx)
@@ -4591,111 +4614,25 @@ impl Editor {
                     )
                     .separator()
                 })
-                .when_some(toggle_state_entry, |this, (msg, action)| {
-                    this.entry(msg, Some(action), {
-                        let weak_editor = weak_editor.clone();
-                        let breakpoint = breakpoint.clone();
-                        move |_window, cx| {
-                            weak_editor
-                                .update(cx, |this, cx| {
-                                    this.edit_breakpoint_at_anchor(
-                                        anchor,
-                                        breakpoint.as_ref().clone(),
-                                        BreakpointEditAction::InvertState,
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                        }
-                    })
-                })
-                .entry(
-                    set_breakpoint_msg,
-                    Some(crate::actions::ToggleBreakpoint.boxed_clone()),
+                // 1. Git Blame (PhpStorm top gutter action)
+                .toggleable_entry(
+                    git_blame_msg,
+                    git_blame_enabled,
+                    ui::IconPosition::Start,
+                    Some(Blame.boxed_clone()),
                     {
-                        let weak_editor = weak_editor.clone();
-                        let breakpoint = breakpoint.clone();
-                        move |_window, cx| {
-                            weak_editor
-                                .update(cx, |this, cx| {
-                                    this.edit_breakpoint_at_anchor(
-                                        anchor,
-                                        breakpoint.as_ref().clone(),
-                                        BreakpointEditAction::Toggle,
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                        }
-                    },
-                )
-                .entry(
-                    log_breakpoint_msg,
-                    Some(crate::actions::EditLogBreakpoint.boxed_clone()),
-                    {
-                        let breakpoint = breakpoint.clone();
                         let weak_editor = weak_editor.clone();
                         move |window, cx| {
                             weak_editor
                                 .update(cx, |this, cx| {
-                                    this.add_edit_breakpoint_block(
-                                        anchor,
-                                        breakpoint.as_ref(),
-                                        BreakpointPromptEditAction::Log,
-                                        window,
-                                        cx,
-                                    );
+                                    this.toggle_git_blame(&Blame, window, cx);
                                 })
                                 .log_err();
                         }
                     },
                 )
-                .entry(condition_breakpoint_msg, None, {
-                    let breakpoint = breakpoint.clone();
-                    let weak_editor = weak_editor.clone();
-                    move |window, cx| {
-                        weak_editor
-                            .update(cx, |this, cx| {
-                                this.add_edit_breakpoint_block(
-                                    anchor,
-                                    breakpoint.as_ref(),
-                                    BreakpointPromptEditAction::Condition,
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .log_err();
-                    }
-                })
-                .entry(hit_condition_breakpoint_msg, None, {
-                    let breakpoint = breakpoint.clone();
-                    let weak_editor = weak_editor.clone();
-                    move |window, cx| {
-                        weak_editor
-                            .update(cx, |this, cx| {
-                                this.add_edit_breakpoint_block(
-                                    anchor,
-                                    breakpoint.as_ref(),
-                                    BreakpointPromptEditAction::HitCondition,
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .log_err();
-                    }
-                })
                 .separator()
-                .entry(git_blame_msg, Some(Blame.boxed_clone()), {
-                    let weak_editor = weak_editor.clone();
-                    move |window, cx| {
-                        weak_editor
-                            .update(cx, |this, cx| {
-                                this.toggle_git_blame(&Blame, window, cx);
-                            })
-                            .log_err();
-                    }
-                })
-                .separator()
+                // 2. Bookmarks
                 .entry(set_bookmark_msg, Some(ToggleBookmark.boxed_clone()), {
                     let weak_editor = weak_editor.clone();
                     move |_window, cx| {
@@ -4706,18 +4643,232 @@ impl Editor {
                             .log_err();
                     }
                 })
-                .when(has_bookmark, |this| {
-                    this.entry(
-                        "Edit Bookmark",
-                        Some(EditBookmark.boxed_clone()),
+                .entry(
+                    mnemonic_bookmark_msg,
+                    Some(EditBookmark.boxed_clone()),
+                    {
+                        let weak_editor = weak_editor.clone();
                         move |window, cx| {
                             weak_editor
                                 .update(cx, |this, cx| {
+                                    if this.bookmark_at_row(row, window, cx).is_none() {
+                                        this.toggle_bookmark_at_anchor(anchor, cx);
+                                    }
                                     this.edit_bookmark_at_anchor(anchor, window, cx);
                                 })
                                 .log_err();
-                        },
-                    )
+                        }
+                    },
+                )
+                .separator()
+                // 3. Soft-Wrap
+                .toggleable_entry(
+                    "Soft-Wrap",
+                    soft_wrap_enabled,
+                    ui::IconPosition::Start,
+                    Some(ToggleSoftWrap.boxed_clone()),
+                    {
+                        let weak_editor = weak_editor.clone();
+                        move |window, cx| {
+                            weak_editor
+                                .update(cx, |this, cx| {
+                                    this.toggle_soft_wrap(&ToggleSoftWrap, window, cx);
+                                })
+                                .log_err();
+                        }
+                    },
+                )
+                .entry("Configure Soft Wraps…", None, move |window, cx| {
+                    window.dispatch_action(
+                        zed_actions::OpenSettingsAt {
+                            path: "soft_wrap".to_string(),
+                            target: None,
+                        }
+                        .boxed_clone(),
+                        cx,
+                    );
+                })
+                .separator()
+                // 4. Appearance submenu & Gutter Icons settings
+                .submenu("Appearance", {
+                    let weak_editor = weak_editor.clone();
+                    move |menu, _, _| {
+                        menu.toggleable_entry(
+                            "Show Line Numbers",
+                            line_numbers_enabled,
+                            ui::IconPosition::Start,
+                            Some(ToggleLineNumbers.boxed_clone()),
+                            {
+                                let weak_editor = weak_editor.clone();
+                                move |window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.toggle_line_numbers(&ToggleLineNumbers, window, cx);
+                                        })
+                                        .log_err();
+                                }
+                            },
+                        )
+                        .toggleable_entry(
+                            "Show Indent Guides",
+                            indent_guides_enabled,
+                            ui::IconPosition::Start,
+                            Some(ToggleIndentGuides.boxed_clone()),
+                            {
+                                let weak_editor = weak_editor.clone();
+                                move |window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.toggle_indent_guides(&ToggleIndentGuides, window, cx);
+                                        })
+                                        .log_err();
+                                }
+                            },
+                        )
+                        .toggleable_entry(
+                            "Show Inlay Hints",
+                            inlay_hints_enabled,
+                            ui::IconPosition::Start,
+                            Some(ToggleInlayHints.boxed_clone()),
+                            {
+                                let weak_editor = weak_editor.clone();
+                                move |window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.toggle_inlay_hints(&ToggleInlayHints, window, cx);
+                                        })
+                                        .log_err();
+                                }
+                            },
+                        )
+                        .toggleable_entry(
+                            "Show Git Diff Indicators",
+                            git_diff_gutter_enabled,
+                            ui::IconPosition::Start,
+                            None,
+                            {
+                                let weak_editor = weak_editor.clone();
+                                move |_window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.set_show_git_diff_gutter(!git_diff_gutter_enabled, cx);
+                                        })
+                                        .log_err();
+                                }
+                            },
+                        )
+                    }
+                })
+                .entry("Configure Gutter Icons…", None, move |window, cx| {
+                    window.dispatch_action(
+                        zed_actions::OpenSettingsAt {
+                            path: "gutter".to_string(),
+                            target: None,
+                        }
+                        .boxed_clone(),
+                        cx,
+                    );
+                })
+                .separator()
+                // 5. Breakpoints submenu (keeps all debugger breakpoint actions accessible)
+                .submenu("Breakpoints", {
+                    let weak_editor = weak_editor.clone();
+                    let breakpoint = breakpoint.clone();
+                    move |menu, _, _| {
+                        menu.when_some(toggle_state_entry.as_ref(), |this, (msg, action)| {
+                            this.entry(*msg, Some(action.boxed_clone()), {
+                                let weak_editor = weak_editor.clone();
+                                let breakpoint = breakpoint.clone();
+                                move |_window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.edit_breakpoint_at_anchor(
+                                                anchor,
+                                                breakpoint.as_ref().clone(),
+                                                BreakpointEditAction::InvertState,
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                }
+                            })
+                        })
+                        .entry(
+                            set_breakpoint_msg,
+                            Some(crate::actions::ToggleBreakpoint.boxed_clone()),
+                            {
+                                let weak_editor = weak_editor.clone();
+                                let breakpoint = breakpoint.clone();
+                                move |_window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.edit_breakpoint_at_anchor(
+                                                anchor,
+                                                breakpoint.as_ref().clone(),
+                                                BreakpointEditAction::Toggle,
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                }
+                            },
+                        )
+                        .entry(
+                            log_breakpoint_msg,
+                            Some(crate::actions::EditLogBreakpoint.boxed_clone()),
+                            {
+                                let breakpoint = breakpoint.clone();
+                                let weak_editor = weak_editor.clone();
+                                move |window, cx| {
+                                    weak_editor
+                                        .update(cx, |this, cx| {
+                                            this.add_edit_breakpoint_block(
+                                                anchor,
+                                                breakpoint.as_ref(),
+                                                BreakpointPromptEditAction::Log,
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                }
+                            },
+                        )
+                        .entry(condition_breakpoint_msg, None, {
+                            let breakpoint = breakpoint.clone();
+                            let weak_editor = weak_editor.clone();
+                            move |window, cx| {
+                                weak_editor
+                                    .update(cx, |this, cx| {
+                                        this.add_edit_breakpoint_block(
+                                            anchor,
+                                            breakpoint.as_ref(),
+                                            BreakpointPromptEditAction::Condition,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            }
+                        })
+                        .entry(hit_condition_breakpoint_msg, None, {
+                            let breakpoint = breakpoint.clone();
+                            let weak_editor = weak_editor.clone();
+                            move |window, cx| {
+                                weak_editor
+                                    .update(cx, |this, cx| {
+                                        this.add_edit_breakpoint_block(
+                                            anchor,
+                                            breakpoint.as_ref(),
+                                            BreakpointPromptEditAction::HitCondition,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            }
+                        })
+                    }
                 })
         })
     }

@@ -404,6 +404,7 @@ fn render_conflict_buttons(
                 }),
         )
         .when(is_ai_enabled, |this| {
+            let editor = editor.clone();
             this.child(Divider::vertical()).child(
                 Button::new("resolve-with-agent", "Resolve with Agent")
                     .label_size(LabelSize::Small)
@@ -453,13 +454,60 @@ fn render_conflict_buttons(
         })
         .child(Divider::vertical())
         .child(
-            Button::new("open-conflicts-dialog-btn", "Conflicts Dialog…")
+            Button::new("open-3way-merge-btn", "3-Way Merge…")
                 .label_size(LabelSize::Small)
                 .start_icon(
                     Icon::new(IconName::GitMergeConflict)
                         .size(IconSize::Small)
-                        .color(Color::Muted),
+                        .color(Color::Accent),
                 )
+                .tooltip(Tooltip::text("Open PhpStorm-style 3-way Merge Revisions window"))
+                .on_click({
+                    let editor = editor.clone();
+                    let conflict = conflict.clone();
+                    move |_, _window, cx| {
+                        let resolved = editor
+                            .update(cx, |editor, cx| {
+                                let project = editor.project()?.clone();
+                                let multibuffer = editor.buffer().read(cx);
+                                let buffer_id = conflict.ours.end.buffer_id;
+                                let buffer = multibuffer.buffer(buffer_id)?;
+                                let abs_path = buffer
+                                    .read(cx)
+                                    .file()
+                                    .and_then(|f| f.as_local())
+                                    .map(|f| f.abs_path(cx))?;
+                                let repo = project
+                                    .read(cx)
+                                    .git_store()
+                                    .read(cx)
+                                    .active_repository()?;
+                                let work_dir = repo.read(cx).work_directory_abs_path.to_path_buf();
+                                let rel_path = abs_path
+                                    .strip_prefix(&work_dir)
+                                    .ok()?
+                                    .to_string_lossy()
+                                    .replace('\\', "/");
+                                Some((work_dir, rel_path, repo))
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some((work_dir, rel_path, repo)) = resolved {
+                            crate::merge_revisions_window::MergeRevisionsWindow::open(
+                                work_dir,
+                                rel_path,
+                                WeakEntity::new_invalid(),
+                                Some(repo),
+                                None,
+                                cx,
+                            );
+                        }
+                    }
+                }),
+        )
+        .child(
+            Button::new("open-conflicts-dialog-btn", "Conflicts Dialog…")
+                .label_size(LabelSize::Small)
                 .tooltip(Tooltip::text("Open PhpStorm-style Conflicts dialog"))
                 .on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(crate::conflicts_dialog::ResolveConflicts), cx);
