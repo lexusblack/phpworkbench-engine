@@ -75,16 +75,11 @@ impl FileTransferPanel {
             cx.new(|cx| {
                 let focus_handle = cx.focus_handle();
                 let weak_self = cx.entity().downgrade();
-                if cx.has_global::<DeployTransferGlobal>() {
-                    cx.global_mut::<DeployTransferGlobal>().file_transfer_panel = Some(weak_self);
-                } else {
-                    cx.set_global(DeployTransferGlobal {
-                        state: crate::DeployTransferState::Idle,
-                        indicator: None,
-                        file_transfer_panel: Some(weak_self),
-                        history: Vec::new(),
-                    });
-                }
+                DeployTransferGlobal::register_file_transfer_panel(weak_self, cx);
+                cx.observe_global::<DeployShared>(|_, cx| {
+                    cx.notify();
+                })
+                .detach();
                 Self {
                     workspace: workspace.weak_handle(),
                     focus_handle,
@@ -98,15 +93,24 @@ impl FileTransferPanel {
 
 impl Render for FileTransferPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws_root = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| crate::resolve_deploy_root(ws.read(cx), cx));
         let (history, active_server, is_auto_upload, transfer_state) = if cx.has_global::<DeployTransferGlobal>() {
             let global = cx.global::<DeployTransferGlobal>();
-            let shared = if cx.has_global::<DeployShared>() {
-                Some(cx.global::<DeployShared>())
-            } else {
-                None
-            };
-            let active = shared.and_then(|s| s.active.clone()).unwrap_or_else(|| "No Server".to_string());
-            let auto = shared.map(|s| s.auto_upload).unwrap_or(false);
+            let project_state = cx
+                .has_global::<DeployShared>()
+                .then(|| {
+                    let shared = cx.global::<DeployShared>();
+                    ws_root.as_deref().and_then(|r| shared.for_root(r)).cloned()
+                })
+                .flatten();
+            let active = project_state
+                .as_ref()
+                .and_then(|s| s.active.clone())
+                .unwrap_or_else(|| "No Server".to_string());
+            let auto = project_state.as_ref().map(|s| s.auto_upload).unwrap_or(false);
             (global.history.clone(), active, auto, global.state.clone())
         } else {
             (Vec::new(), "No Server".to_string(), false, crate::DeployTransferState::Idle)
@@ -275,12 +279,9 @@ impl Render for FileTransferPanel {
                             .py_0p5()
                             .rounded_xs()
                             .bg(if is_auto_upload { gpui::rgb(0x1d3a2e) } else { gpui::rgb(0x3a2e1d) })
-                            .on_click(cx.listener(|_this, _, _window, cx| {
-                                if cx.has_global::<DeployShared>() {
-                                    let current = cx.global::<DeployShared>().auto_upload;
-                                    cx.global_mut::<DeployShared>().auto_upload = !current;
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(|_this, _, window, cx| {
+                                window.dispatch_action(Box::new(crate::ToggleAutomaticUpload), cx);
+                                cx.notify();
                             }))
                             .child(
                                 Label::new(if is_auto_upload { "Auto-upload: ON" } else { "Auto-upload: OFF" })

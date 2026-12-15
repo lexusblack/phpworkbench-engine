@@ -866,7 +866,7 @@ fn dialog_add_server(servers: &mut Vec<RemoteServer>, root: &Path, next_number: 
     servers.push(blank);
 }
 
-pub struct DeployDialogWindow(pub Option<AnyWindowHandle>);
+pub struct DeployDialogWindow(pub HashMap<PathBuf, AnyWindowHandle>);
 
 impl gpui::Global for DeployDialogWindow {}
 pub struct DeploymentDialog {
@@ -1127,7 +1127,7 @@ impl DeploymentDialog {
                 Some(0)
             });
         if cx.has_global::<DeployShared>() {
-            self.panel = cx.global::<DeployShared>().panel.clone();
+            self.panel = cx.global::<DeployShared>().panel_for_root(&self.root);
         }
         self.update_next_number();
         if let Some(server) = self.selected.and_then(|index| self.servers.get(index)) {
@@ -2083,7 +2083,7 @@ impl DeploymentDialog {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cx.has_global::<DeployDialogWindow>() {
-            cx.global_mut::<DeployDialogWindow>().0 = None;
+            cx.global_mut::<DeployDialogWindow>().0.remove(&self.root);
         }
         window.remove_window();
         cx.notify();
@@ -2098,21 +2098,28 @@ impl DeploymentDialog {
         let active = self
             .selected
             .and_then(|index| self.servers.get(index))
-            .map(|server| server.name.clone())
-            .or_else(|| names.first().cloned());
-        let panel = self.panel.clone();
+            .map(|server| server.name.clone());
+        let panel = self.panel.clone().or_else(|| {
+            cx.has_global::<DeployShared>()
+                .then(|| cx.global::<DeployShared>().panel_for_root(&self.root))
+                .flatten()
+        });
         let auto_upload = self
             .selected
             .and_then(|index| self.servers.get(index))
             .map(|server| server.upload_on_save)
             .unwrap_or(false);
-        cx.set_global(DeployShared {
-            servers: names,
-            active,
-            auto_upload,
-            panel,
-            root: Some(self.root.clone()),
-        });
+        upsert_deploy_shared_project(
+            ProjectDeployState {
+                servers: names,
+                active,
+                auto_upload,
+                panel,
+                root: self.root.clone(),
+            },
+            true,
+            cx,
+        );
         request_reload_menus(cx);
     }
 }
@@ -4276,24 +4283,28 @@ pub fn open_deployment_window(root: PathBuf, cx: &mut App) {
         .and_then(Value::as_str)
         .map(str::to_string);
     let panel = if cx.has_global::<DeployShared>() {
-        cx.global::<DeployShared>().panel.clone()
+        cx.global::<DeployShared>().panel_for_root(&root)
     } else {
         None
     };
     let active = resolve_active_server(configured_active, configured_default, &names);
     let auto_upload = is_deploy_auto_upload(&root, active.as_deref());
-    cx.set_global(DeployShared {
-        servers: names.clone(),
-        active,
-        auto_upload,
-        panel,
-        root: Some(root.clone()),
-    });
+    upsert_deploy_shared_project(
+        ProjectDeployState {
+            servers: names.clone(),
+            active,
+            auto_upload,
+            panel,
+            root: root.clone(),
+        },
+        true,
+        cx,
+    );
 
     if !cx.has_global::<DeployDialogWindow>() {
-        cx.set_global(DeployDialogWindow(None));
+        cx.set_global(DeployDialogWindow(HashMap::new()));
     }
-    let existing = cx.global::<DeployDialogWindow>().0;
+    let existing = cx.global::<DeployDialogWindow>().0.get(&root).copied();
     if let Some(handle) = existing.and_then(|any| any.downcast::<DeploymentDialog>()) {
         let resumed = handle.update(cx, |dialog, window, cx| {
             dialog.resume_with_root(root.clone(), window, cx);
@@ -4303,23 +4314,30 @@ pub fn open_deployment_window(root: PathBuf, cx: &mut App) {
         if resumed.is_ok() {
             return;
         }
-        cx.global_mut::<DeployDialogWindow>().0 = None;
+        cx.global_mut::<DeployDialogWindow>().0.remove(&root);
     }
 
+    let project_label = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| format!("Deployment — {n}"))
+        .unwrap_or_else(|| "Deployment".to_string());
     let window_bounds = dialog_bounds("deployment", size(px(660.), px(470.)), cx);
+    let root_for_window = root.clone();
+    let title_for_window = project_label.clone();
     let handle = cx
         .open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Deployment")),
+                    title: Some(SharedString::from(project_label)),
                     ..Default::default()
                 }),
                 window_bounds: Some(window_bounds),
                 ..Default::default()
             },
-            |window, cx| {
-                window.set_window_title("Deployment");
-                let view = cx.new(|cx| DeploymentDialog::new(root.clone(), window, cx));
+            move |window, cx| {
+                window.set_window_title(&title_for_window);
+                let view = cx.new(|cx| DeploymentDialog::new(root_for_window.clone(), window, cx));
                 window.activate_window();
                 view.focus_handle(cx).focus(window, cx);
                 view
@@ -4327,7 +4345,9 @@ pub fn open_deployment_window(root: PathBuf, cx: &mut App) {
         )
         .log_err();
     if let Some(handle) = handle {
-        cx.global_mut::<DeployDialogWindow>().0 = Some(handle.into());
+        cx.global_mut::<DeployDialogWindow>()
+            .0
+            .insert(root, handle.into());
     }
 }
 
@@ -4373,12 +4393,111 @@ pub fn is_deploy_auto_upload(root: &Path, active: Option<&str>) -> bool {
     false
 }
 
+#[derive(Clone, Default)]
+pub struct ProjectDeployState {
+    pub servers: Vec<String>,
+    pub active: Option<String>,
+    pub auto_upload: bool,
+    pub panel: Option<WeakEntity<PhpPanel>>,
+    pub root: PathBuf,
+}
+
+#[derive(Clone, Default)]
 pub struct DeployShared {
+    /// Per-project deployment state keyed by project root so multiple open
+    /// windows never overwrite each other's FTP servers, active server,
+    /// auto-upload flag, or PhpPanel reference.
+    pub by_root: HashMap<PathBuf, ProjectDeployState>,
+    /// Mirror of the currently focused project window (used only by the
+    /// single macOS top application menu bar).
     pub servers: Vec<String>,
     pub active: Option<String>,
     pub auto_upload: bool,
     pub panel: Option<WeakEntity<PhpPanel>>,
     pub root: Option<PathBuf>,
+}
+
+impl DeployShared {
+    pub fn for_root(&self, root: &Path) -> Option<&ProjectDeployState> {
+        if let Some(state) = self.by_root.get(root) {
+            return Some(state);
+        }
+        self.by_root
+            .iter()
+            .filter(|(k, _)| root.starts_with(k.as_path()) || k.starts_with(root))
+            .max_by_key(|(k, _)| k.as_os_str().len())
+            .map(|(_, v)| v)
+    }
+
+    pub fn panel_for_root(&self, root: &Path) -> Option<WeakEntity<PhpPanel>> {
+        self.for_root(root).and_then(|s| s.panel.clone())
+    }
+
+    pub fn upsert_project(&mut self, state: ProjectDeployState, make_focused: bool) {
+        let should_focus = make_focused || self.root.is_none() || self.root.as_deref() == Some(state.root.as_path());
+        self.by_root.insert(state.root.clone(), state.clone());
+        if should_focus {
+            self.servers = state.servers;
+            self.active = state.active;
+            self.auto_upload = state.auto_upload;
+            self.panel = state.panel;
+            self.root = Some(state.root);
+        }
+    }
+
+    pub fn set_focused_root(&mut self, root: &Path) -> bool {
+        if let Some(state) = self.for_root(root).cloned() {
+            let changed = self.root.as_deref() != Some(state.root.as_path())
+                || self.servers != state.servers
+                || self.active != state.active
+                || self.auto_upload != state.auto_upload;
+            self.servers = state.servers;
+            self.active = state.active;
+            self.auto_upload = state.auto_upload;
+            self.panel = state.panel;
+            self.root = Some(state.root);
+            changed
+        } else {
+            let changed = self.root.as_deref() != Some(root) || !self.servers.is_empty();
+            self.servers.clear();
+            self.active = None;
+            self.auto_upload = false;
+            self.panel = None;
+            self.root = Some(root.to_path_buf());
+            changed
+        }
+    }
+}
+
+pub fn upsert_deploy_shared_project(state: ProjectDeployState, make_focused: bool, cx: &mut App) {
+    let mut next = if cx.has_global::<DeployShared>() {
+        cx.global::<DeployShared>().clone()
+    } else {
+        DeployShared::default()
+    };
+    next.upsert_project(state, make_focused);
+    cx.set_global(next);
+}
+
+pub fn sync_focused_workspace_globals(workspace: &Workspace, cx: &mut App) {
+    let Some(root) = resolve_deploy_root(workspace, cx) else {
+        return;
+    };
+    if cx.has_global::<DeployShared>() {
+        let mut next = cx.global::<DeployShared>().clone();
+        if next.set_focused_root(&root) {
+            cx.set_global(next);
+            request_reload_menus(cx);
+        }
+    }
+    if cx.has_global::<AiCliShared>() {
+        let mut next = cx.global::<AiCliShared>().clone();
+        if let Some(agent) = next.by_root.get(&root).cloned() {
+            next.agent = agent;
+            next.root = Some(root);
+            cx.set_global(next);
+        }
+    }
 }
 
 impl gpui::Global for DeployShared {}
@@ -4442,9 +4561,45 @@ pub struct TransferLogEntry {
 #[derive(Clone, Default)]
 pub struct DeployTransferGlobal {
     pub state: DeployTransferState,
-    pub indicator: Option<WeakEntity<DeployServerIndicator>>,
-    pub file_transfer_panel: Option<WeakEntity<FileTransferPanel>>,
+    pub indicators: Vec<WeakEntity<DeployServerIndicator>>,
+    pub file_transfer_panels: Vec<WeakEntity<FileTransferPanel>>,
     pub history: Vec<TransferLogEntry>,
+}
+
+impl DeployTransferGlobal {
+    pub fn register_indicator(weak: WeakEntity<DeployServerIndicator>, cx: &mut App) {
+        if cx.has_global::<DeployTransferGlobal>() {
+            let global = cx.global_mut::<DeployTransferGlobal>();
+            global.indicators.retain(|i| i.upgrade().is_some());
+            if !global.indicators.iter().any(|i| i.entity_id() == weak.entity_id()) {
+                global.indicators.push(weak);
+            }
+        } else {
+            cx.set_global(DeployTransferGlobal {
+                state: DeployTransferState::Idle,
+                indicators: vec![weak],
+                file_transfer_panels: Vec::new(),
+                history: Vec::new(),
+            });
+        }
+    }
+
+    pub fn register_file_transfer_panel(weak: WeakEntity<FileTransferPanel>, cx: &mut App) {
+        if cx.has_global::<DeployTransferGlobal>() {
+            let global = cx.global_mut::<DeployTransferGlobal>();
+            global.file_transfer_panels.retain(|p| p.upgrade().is_some());
+            if !global.file_transfer_panels.iter().any(|p| p.entity_id() == weak.entity_id()) {
+                global.file_transfer_panels.push(weak);
+            }
+        } else {
+            cx.set_global(DeployTransferGlobal {
+                state: DeployTransferState::Idle,
+                indicators: Vec::new(),
+                file_transfer_panels: vec![weak],
+                history: Vec::new(),
+            });
+        }
+    }
 }
 
 pub fn current_time_str() -> String {
@@ -4475,28 +4630,31 @@ pub fn record_transfer_log(
         success,
         message,
     };
-    let ftp = if cx.has_global::<DeployTransferGlobal>() {
+    let panels = if cx.has_global::<DeployTransferGlobal>() {
         let global = cx.global_mut::<DeployTransferGlobal>();
         global.history.push(entry);
         if global.history.len() > 200 {
             global.history.remove(0);
         }
-        global.file_transfer_panel.clone()
+        global.file_transfer_panels.retain(|p| p.upgrade().is_some());
+        global.file_transfer_panels.clone()
     } else {
         cx.set_global(DeployTransferGlobal {
             state: DeployTransferState::Idle,
-            indicator: None,
-            file_transfer_panel: None,
+            indicators: Vec::new(),
+            file_transfer_panels: Vec::new(),
             history: vec![entry],
         });
-        None
+        Vec::new()
     };
-    if let Some(ftp_weak) = ftp {
+    if !panels.is_empty() {
         cx.defer(move |cx| {
-            if let Some(panel) = ftp_weak.upgrade() {
-                panel.update(cx, |_, cx| {
-                    cx.notify();
-                });
+            for ftp_weak in panels {
+                if let Some(panel) = ftp_weak.upgrade() {
+                    panel.update(cx, |_, cx| {
+                        cx.notify();
+                    });
+                }
             }
         });
     }
@@ -4510,22 +4668,54 @@ impl Default for DeployTransferState {
 
 impl gpui::Global for DeployTransferGlobal {}
 
+fn select_transfer_indicators(
+    indicators: &[WeakEntity<DeployServerIndicator>],
+    focused_root: Option<&Path>,
+    cx: &App,
+) -> Vec<Entity<DeployServerIndicator>> {
+    let live: Vec<Entity<DeployServerIndicator>> = indicators
+        .iter()
+        .filter_map(|i| i.upgrade())
+        .collect();
+    if let Some(target_root) = focused_root {
+        let matched: Vec<Entity<DeployServerIndicator>> = live
+            .iter()
+            .filter(|ind| {
+                ind.read(cx)
+                    .workspace
+                    .upgrade()
+                    .and_then(|ws| resolve_deploy_root(ws.read(cx), cx))
+                    .as_deref()
+                    == Some(target_root)
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    live
+}
+
 pub fn set_deploy_transfer_started(message: String, cx: &mut App) {
     if cx.has_global::<DeployTransferGlobal>() {
-        let (indicator, ftp) = {
-            let mut global = cx.global_mut::<DeployTransferGlobal>();
+        let (indicators, panels) = {
+            let global = cx.global_mut::<DeployTransferGlobal>();
             global.state = DeployTransferState::Transferring {
                 message: message.clone(),
                 started_at: std::time::Instant::now(),
             };
-            (global.indicator.clone(), global.file_transfer_panel.clone())
+            global.indicators.retain(|i| i.upgrade().is_some());
+            global.file_transfer_panels.retain(|p| p.upgrade().is_some());
+            (global.indicators.clone(), global.file_transfer_panels.clone())
         };
-        let panel = if cx.has_global::<DeployShared>() {
-            cx.global::<DeployShared>().panel.clone()
+        let (focused_root, panel) = if cx.has_global::<DeployShared>() {
+            let shared = cx.global::<DeployShared>();
+            (shared.root.clone(), shared.panel.clone())
         } else {
-            None
+            (None, None)
         };
-        if let Some(indicator) = indicator.and_then(|i| i.upgrade()) {
+        for indicator in select_transfer_indicators(&indicators, focused_root.as_deref(), cx) {
             indicator.update(cx, |this, cx| {
                 this.transfer_state = DeployTransferState::Transferring {
                     message: message.clone(),
@@ -4545,12 +4735,14 @@ pub fn set_deploy_transfer_started(message: String, cx: &mut App) {
                 }
             });
         }
-        if let Some(ftp_weak) = ftp {
+        if !panels.is_empty() {
             cx.defer(move |cx| {
-                if let Some(ftp) = ftp_weak.upgrade() {
-                    ftp.update(cx, |_, cx| {
-                        cx.notify();
-                    });
+                for ftp_weak in panels {
+                    if let Some(ftp) = ftp_weak.upgrade() {
+                        ftp.update(cx, |_, cx| {
+                            cx.notify();
+                        });
+                    }
                 }
             });
         }
@@ -4560,8 +4752,8 @@ pub fn set_deploy_transfer_started(message: String, cx: &mut App) {
                 message: message.clone(),
                 started_at: std::time::Instant::now(),
             },
-            indicator: None,
-            file_transfer_panel: None,
+            indicators: Vec::new(),
+            file_transfer_panels: Vec::new(),
             history: Vec::new(),
         });
     }
@@ -4569,21 +4761,24 @@ pub fn set_deploy_transfer_started(message: String, cx: &mut App) {
 
 pub fn set_deploy_transfer_finished(success: bool, message: String, cx: &mut App) {
     if cx.has_global::<DeployTransferGlobal>() {
-        let (indicator, ftp) = {
-            let mut global = cx.global_mut::<DeployTransferGlobal>();
+        let (indicators, panels) = {
+            let global = cx.global_mut::<DeployTransferGlobal>();
             global.state = DeployTransferState::Finished {
                 message: message.clone(),
                 success,
                 at: std::time::Instant::now(),
             };
-            (global.indicator.clone(), global.file_transfer_panel.clone())
+            global.indicators.retain(|i| i.upgrade().is_some());
+            global.file_transfer_panels.retain(|p| p.upgrade().is_some());
+            (global.indicators.clone(), global.file_transfer_panels.clone())
         };
-        let panel = if cx.has_global::<DeployShared>() {
-            cx.global::<DeployShared>().panel.clone()
+        let (focused_root, panel) = if cx.has_global::<DeployShared>() {
+            let shared = cx.global::<DeployShared>();
+            (shared.root.clone(), shared.panel.clone())
         } else {
-            None
+            (None, None)
         };
-        if let Some(indicator) = indicator.and_then(|i| i.upgrade()) {
+        for indicator in select_transfer_indicators(&indicators, focused_root.as_deref(), cx) {
             indicator.update(cx, |this, cx| {
                 this.transfer_state = DeployTransferState::Finished {
                     message: message.clone(),
@@ -4624,12 +4819,14 @@ pub fn set_deploy_transfer_finished(success: bool, message: String, cx: &mut App
                 }
             });
         }
-        if let Some(ftp_weak) = ftp {
+        if !panels.is_empty() {
             cx.defer(move |cx| {
-                if let Some(ftp) = ftp_weak.upgrade() {
-                    ftp.update(cx, |_, cx| {
-                        cx.notify();
-                    });
+                for ftp_weak in panels {
+                    if let Some(ftp) = ftp_weak.upgrade() {
+                        ftp.update(cx, |_, cx| {
+                            cx.notify();
+                        });
+                    }
                 }
             });
         }
@@ -4640,21 +4837,43 @@ pub fn set_deploy_transfer_finished(success: bool, message: String, cx: &mut App
                 success,
                 at: std::time::Instant::now(),
             },
-            indicator: None,
-            file_transfer_panel: None,
+            indicators: Vec::new(),
+            file_transfer_panels: Vec::new(),
             history: Vec::new(),
         });
     }
 }
 
 pub fn set_active_deployment_server(name: Option<String>, cx: &mut App) {
+    let root = cx
+        .has_global::<DeployShared>()
+        .then(|| cx.global::<DeployShared>().root.clone())
+        .flatten();
+    set_active_deployment_server_for_root(root, name, cx);
+}
+
+pub fn set_active_deployment_server_for_root(
+    target_root: Option<PathBuf>,
+    name: Option<String>,
+    cx: &mut App,
+) {
     if !cx.has_global::<DeployShared>() {
         return;
     }
     let shared = cx.global::<DeployShared>();
-    let servers = shared.servers.clone();
-    let panel = shared.panel.clone();
-    let root = shared.root.clone();
+    let root = target_root.or_else(|| shared.root.clone());
+    let project_state = root
+        .as_deref()
+        .and_then(|r| shared.for_root(r))
+        .cloned();
+    let servers = project_state
+        .as_ref()
+        .map(|s| s.servers.clone())
+        .unwrap_or_else(|| shared.servers.clone());
+    let panel = project_state
+        .as_ref()
+        .and_then(|s| s.panel.clone())
+        .or_else(|| shared.panel.clone());
 
     let mut auto_upload = false;
 
@@ -4683,13 +4902,26 @@ pub fn set_active_deployment_server(name: Option<String>, cx: &mut App) {
         let _ = write_config_object(&config_path, &config);
     }
 
-    cx.set_global(DeployShared {
-        servers,
-        active: name.clone(),
-        auto_upload,
-        panel: panel.clone(),
-        root,
-    });
+    if let Some(root_pb) = root.clone() {
+        upsert_deploy_shared_project(
+            ProjectDeployState {
+                servers,
+                active: name.clone(),
+                auto_upload,
+                panel: panel.clone(),
+                root: root_pb,
+            },
+            true,
+            cx,
+        );
+    } else {
+        let mut next = cx.global::<DeployShared>().clone();
+        next.servers = servers;
+        next.active = name.clone();
+        next.auto_upload = auto_upload;
+        next.panel = panel.clone();
+        cx.set_global(next);
+    }
 
     if let Some(panel_weak) = panel {
         let name_clone = name.clone();
@@ -4727,26 +4959,30 @@ pub fn trigger_auto_upload_on_save(abs_path: PathBuf, workspace: Option<WeakEnti
     }
 
     cx.defer(move |cx| {
-        if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
-            if let Some(ws) = workspace.as_ref().and_then(|w| w.upgrade()) {
-                ws.update(cx, |workspace, cx| {
-                    init_workspace_deployment(workspace, cx);
-                });
-            }
-            if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
-                if let Some(root) = find_root_for_path(&abs_path) {
-                    sync_deploy_shared_for_root(&root, cx);
-                }
-            }
+        let ws_root = workspace
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .and_then(|ws| resolve_deploy_root(ws.read(cx), cx));
+        let root = ws_root.or_else(|| find_root_for_path(&abs_path));
+        let Some(root) = root else {
+            return;
+        };
+
+        let has_entry = cx.has_global::<DeployShared>()
+            && cx.global::<DeployShared>().for_root(&root).is_some();
+        if !has_entry {
+            sync_deploy_shared_for_root(&root, cx);
         }
         if !cx.has_global::<DeployShared>() {
             return;
         }
-        let shared = cx.global::<DeployShared>();
-        let Some(active_name) = shared.active.clone() else {
+        let Some(project_state) = cx.global::<DeployShared>().for_root(&root).cloned() else {
             return;
         };
-        if !shared.auto_upload {
+        let Some(active_name) = project_state.active.clone() else {
+            return;
+        };
+        if !project_state.auto_upload {
             let file_display = abs_path.file_name().and_then(|f| f.to_str()).unwrap_or("file");
             record_transfer_log(
                 "Auto-Upload (skipped)",
@@ -4758,9 +4994,6 @@ pub fn trigger_auto_upload_on_save(abs_path: PathBuf, workspace: Option<WeakEnti
             );
             return;
         }
-        let Some(root) = shared.root.clone().or_else(|| find_root_for_path(&abs_path)) else {
-            return;
-        };
 
         let config_path = deploy_config_path(&root);
         let config = load_config_object(&config_path).unwrap_or_default();
@@ -4930,10 +5163,6 @@ pub fn sync_deploy_shared_for_root(root: &Path, cx: &mut App) {
         })
         .unwrap_or_default();
 
-    if names.is_empty() {
-        return;
-    }
-
     let configured_active = config.get("active").and_then(Value::as_str).map(str::to_string);
     let configured_default = config.get("default").and_then(Value::as_str).map(str::to_string);
     let active = resolve_active_server(configured_active, configured_default, &names);
@@ -4950,25 +5179,29 @@ pub fn sync_deploy_shared_for_root(root: &Path, cx: &mut App) {
 
     let panel = if cx.has_global::<DeployShared>() {
         let existing = cx.global::<DeployShared>();
-        if existing.servers == names
-            && existing.active == active
-            && existing.auto_upload == auto_upload
-            && existing.root.as_deref() == Some(root)
-        {
-            return;
+        if let Some(prev) = existing.for_root(root) {
+            if prev.servers == names && prev.active == active && prev.auto_upload == auto_upload {
+                return;
+            }
+            prev.panel.clone()
+        } else {
+            None
         }
-        existing.panel.clone()
     } else {
         None
     };
 
-    cx.set_global(DeployShared {
-        servers: names,
-        active,
-        auto_upload,
-        panel,
-        root: Some(root.to_path_buf()),
-    });
+    upsert_deploy_shared_project(
+        ProjectDeployState {
+            servers: names,
+            active,
+            auto_upload,
+            panel,
+            root: root.to_path_buf(),
+        },
+        false,
+        cx,
+    );
 
     request_reload_menus(cx);
 }
@@ -5080,7 +5313,9 @@ impl ChooseServerModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let active = if cx.has_global::<DeployShared>() {
-            cx.global::<DeployShared>().active.clone()
+            cx.global::<DeployShared>()
+                .for_root(&root)
+                .and_then(|s| s.active.clone())
         } else {
             load_active_deploy_server(&root)
         };
@@ -5442,15 +5677,27 @@ impl FileTransferLogModal {
 
 impl Render for FileTransferLogModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws_root = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| resolve_deploy_root(ws.read(cx), cx));
         let (history, active_server, is_auto_upload) = if cx.has_global::<DeployTransferGlobal>() {
             let global = cx.global::<DeployTransferGlobal>();
-            let shared = if cx.has_global::<DeployShared>() {
-                Some(cx.global::<DeployShared>())
-            } else {
-                None
-            };
-            let active = shared.and_then(|s| s.active.clone()).unwrap_or_else(|| "No Server".to_string());
-            let auto = shared.map(|s| s.auto_upload).unwrap_or(false);
+            let project_state = cx
+                .has_global::<DeployShared>()
+                .then(|| {
+                    let shared = cx.global::<DeployShared>();
+                    ws_root
+                        .as_deref()
+                        .and_then(|r| shared.for_root(r))
+                        .cloned()
+                })
+                .flatten();
+            let active = project_state
+                .as_ref()
+                .and_then(|s| s.active.clone())
+                .unwrap_or_else(|| "No Server".to_string());
+            let auto = project_state.as_ref().map(|s| s.auto_upload).unwrap_or(false);
             (global.history.clone(), active, auto)
         } else {
             (Vec::new(), "No Server".to_string(), false)
@@ -5677,20 +5924,39 @@ impl Render for FileTransferLogModal {
     }
 }
 
-fn resolve_deploy_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
-    let root = if cx.has_global::<DeployShared>() {
-        cx.global::<DeployShared>().root.clone()
-    } else {
-        None
-    };
-    root.or_else(|| {
-        workspace
-            .project()
-            .read(cx)
-            .visible_worktrees(cx)
-            .next()
-            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-    })
+pub(crate) fn resolve_deploy_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    let worktrees: Vec<PathBuf> = workspace
+        .project()
+        .read(cx)
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect();
+    // Prefer a worktree in THIS workspace that already has project config;
+    // never fall back to another window's global root.
+    for root in &worktrees {
+        if root.join(".phpworkbench/deploy.json").is_file()
+            || root.join(".zed/deploy.json").is_file()
+            || root.join(".phpworkbench/databases.json").is_file()
+            || root.join(".zed/databases.json").is_file()
+        {
+            return Some(root.clone());
+        }
+    }
+    worktrees.into_iter().next()
+}
+
+fn workspace_php_panel(workspace: &Workspace, cx: &App) -> Option<Entity<PhpPanel>> {
+    if let Some(panel) = workspace.panel::<PhpPanel>(cx) {
+        return Some(panel);
+    }
+    let root = resolve_deploy_root(workspace, cx)?;
+    if cx.has_global::<DeployShared>() {
+        return cx
+            .global::<DeployShared>()
+            .panel_for_root(&root)
+            .and_then(|p| p.upgrade());
+    }
+    None
 }
 
 fn resolve_deploy_target_paths(
@@ -5936,19 +6202,15 @@ pub fn execute_deploy_upload(
                             );
                         }
 
-                        if cx.has_global::<DeployShared>() {
-                            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                                panel
-                                    .update(cx, |panel, cx| {
-                                        if success {
-                                            panel.saved_message = Some(final_msg);
-                                        } else {
-                                            panel.saved_message = Some(format!("upload error: {final_msg}"));
-                                        }
-                                        cx.notify();
-                                    })
-                                    .log_err();
-                            }
+                        if let Some(panel) = workspace_php_panel(workspace, cx) {
+                            panel.update(cx, |panel, cx| {
+                                if success {
+                                    panel.saved_message = Some(final_msg);
+                                } else {
+                                    panel.saved_message = Some(format!("upload error: {final_msg}"));
+                                }
+                                cx.notify();
+                            });
                         }
                     }
                 }
@@ -6041,18 +6303,14 @@ pub fn execute_deploy_download(
                     }
                 }
 
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| {
-                                match result {
-                                    Ok(msg) => panel.saved_message = Some(msg),
-                                    Err(err) => panel.saved_message = Some(format!("download error: {err}")),
-                                }
-                                cx.notify();
-                            })
-                            .log_err();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| {
+                        match result {
+                            Ok(msg) => panel.saved_message = Some(msg),
+                            Err(err) => panel.saved_message = Some(format!("download error: {err}")),
+                        }
+                        cx.notify();
+                    });
                 }
             })
             .log_err();
@@ -6256,19 +6514,15 @@ pub fn execute_deploy_batch_upload(
                             );
                         }
 
-                        if cx.has_global::<DeployShared>() {
-                            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                                panel
-                                    .update(cx, |panel, cx| {
-                                        if failed == 0 {
-                                            panel.saved_message = Some(format!("Uploaded {uploaded} files to {server}"));
-                                        } else {
-                                            panel.saved_message = Some(format!("upload error: {failed} of {total} files failed"));
-                                        }
-                                        cx.notify();
-                                    })
-                                    .log_err();
-                            }
+                        if let Some(panel) = workspace_php_panel(workspace, cx) {
+                            panel.update(cx, |panel, cx| {
+                                if failed == 0 {
+                                    panel.saved_message = Some(format!("Uploaded {uploaded} files to {server}"));
+                                } else {
+                                    panel.saved_message = Some(format!("upload error: {failed} of {total} files failed"));
+                                }
+                                cx.notify();
+                            });
                         }
                     }
                 }
@@ -6472,19 +6726,15 @@ pub fn execute_deploy_batch_download(
                             );
                         }
 
-                        if cx.has_global::<DeployShared>() {
-                            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                                panel
-                                    .update(cx, |panel, cx| {
-                                        if failed == 0 {
-                                            panel.saved_message = Some(format!("Downloaded {uploaded} files from {server}"));
-                                        } else {
-                                            panel.saved_message = Some(format!("download error: {failed} of {total} files failed"));
-                                        }
-                                        cx.notify();
-                                    })
-                                    .log_err();
-                            }
+                        if let Some(panel) = workspace_php_panel(workspace, cx) {
+                            panel.update(cx, |panel, cx| {
+                                if failed == 0 {
+                                    panel.saved_message = Some(format!("Downloaded {uploaded} files from {server}"));
+                                } else {
+                                    panel.saved_message = Some(format!("download error: {failed} of {total} files failed"));
+                                }
+                                cx.notify();
+                            });
                         }
                     }
                 }
@@ -6578,15 +6828,11 @@ pub fn execute_deploy_compare(
                         ),
                         cx,
                     );
-                    if cx.has_global::<DeployShared>() {
-                        if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                            panel
-                                .update(cx, |panel, cx| {
-                                    panel.saved_message = Some(format!("compare download failed: {err}"));
-                                    cx.notify();
-                                })
-                                .log_err();
-                        }
+                    if let Some(panel) = workspace_php_panel(workspace, cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.saved_message = Some(format!("compare download failed: {err}"));
+                            cx.notify();
+                        });
                     }
                 })
                 .log_err();
@@ -6722,19 +6968,15 @@ pub fn execute_deploy_sync(
                         );
                     }
                 }
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        let status = match &result {
-                            Ok(_) => SyncStatus::Ok,
-                            Err(e) => SyncStatus::Failed(e.clone()),
-                        };
-                        panel
-                            .update(cx, |panel, cx| {
-                                panel.sync_status.insert(server_name.clone(), status);
-                                cx.notify();
-                            })
-                            .log_err();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    let status = match &result {
+                        Ok(_) => SyncStatus::Ok,
+                        Err(e) => SyncStatus::Failed(e.clone()),
+                    };
+                    panel.update(cx, |panel, cx| {
+                        panel.sync_status.insert(server_name.clone(), status);
+                        cx.notify();
+                    });
                 }
             })
             .log_err();
@@ -8353,15 +8595,11 @@ fn open_sqlite_data_source(
         }
     }
     let Some((root, relative)) = target else {
-        if cx.has_global::<DeployShared>() {
-            if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                panel
-                    .update(cx, |panel, cx| {
-                        panel.saved_message =
-                            Some(format!("failed: '{abs_path}' is not in any project folder"));
-                    })
-                    .log_err();
-            }
+        if let Some(panel) = workspace_php_panel(workspace, cx) {
+            panel.update(cx, |panel, _cx| {
+                panel.saved_message =
+                    Some(format!("failed: '{abs_path}' is not in any project folder"));
+            });
         }
         return;
     };
@@ -8373,29 +8611,21 @@ fn open_sqlite_data_source(
     let rel_path = relative.to_string_lossy().replace('\\', "/");
     match ensure_sqlite_data_source(&root, &rel_path) {
         Ok(name) => {
-            if cx.has_global::<DeployShared>() {
-                if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                    panel
-                        .update(cx, |panel, cx| {
-                            panel.refresh(cx);
-                            panel.select_tab(PanelTab::Databases, cx);
-                            panel.saved_message = None;
-                            panel.expand_database_connection(&name, root.clone(), cx);
-                        })
-                        .log_err();
-                }
+            if let Some(panel) = workspace_php_panel(workspace, cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.refresh(cx);
+                    panel.select_tab(PanelTab::Databases, cx);
+                    panel.saved_message = None;
+                    panel.expand_database_connection(&name, root.clone(), cx);
+                });
             }
         }
         Err(message) => {
-            if cx.has_global::<DeployShared>() {
-                if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                    panel
-                        .update(cx, |panel, cx| {
-                            panel.saved_message = Some(format!("failed: {message}"));
-                            cx.notify();
-                        })
-                        .log_err();
-                }
+            if let Some(panel) = workspace_php_panel(workspace, cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.saved_message = Some(format!("failed: {message}"));
+                    cx.notify();
+                });
             }
         }
     }
@@ -8435,7 +8665,7 @@ enum SchemaListState {
     Failed(String),
 }
 
-pub struct DataSourcesDialogWindow(pub Option<AnyWindowHandle>);
+pub struct DataSourcesDialogWindow(pub HashMap<PathBuf, AnyWindowHandle>);
 
 impl gpui::Global for DataSourcesDialogWindow {}
 
@@ -8646,7 +8876,7 @@ impl DataSourcesDialog {
         self.ssh_menu_open = false;
         seed_data_sources_if_empty(&mut self.sources, &mut self.selected, &self.root);
         if cx.has_global::<DeployShared>() {
-            self.panel = cx.global::<DeployShared>().panel.clone();
+            self.panel = cx.global::<DeployShared>().panel_for_root(&self.root);
         }
         self.tab = DataSourceTab::General;
         self.message = None;
@@ -9280,14 +9510,16 @@ impl DataSourcesDialog {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cx.has_global::<DataSourcesDialogWindow>() {
-            cx.global_mut::<DataSourcesDialogWindow>().0 = None;
+            cx.global_mut::<DataSourcesDialogWindow>()
+                .0
+                .remove(&self.root);
         }
         window.remove_window();
         cx.notify();
     }
 }
 
-pub struct SshConfigDialogWindow(pub Option<AnyWindowHandle>);
+pub struct SshConfigDialogWindow(pub HashMap<PathBuf, AnyWindowHandle>);
 
 impl gpui::Global for SshConfigDialogWindow {}
 
@@ -9413,7 +9645,7 @@ impl SshConfigsDialog {
             Some(0)
         };
         if cx.has_global::<DeployShared>() {
-            self.panel = cx.global::<DeployShared>().panel.clone();
+            self.panel = cx.global::<DeployShared>().panel_for_root(&self.root);
         }
         self.message = None;
         self.test_message = None;
@@ -9746,7 +9978,9 @@ impl SshConfigsDialog {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cx.has_global::<SshConfigDialogWindow>() {
-            cx.global_mut::<SshConfigDialogWindow>().0 = None;
+            cx.global_mut::<SshConfigDialogWindow>()
+                .0
+                .remove(&self.root);
         }
         window.remove_window();
         cx.notify();
@@ -10545,9 +10779,9 @@ fn sshpass_available() -> bool {
 pub fn open_ssh_configs_window(root: PathBuf, cx: &mut App) {
     register_dialog_key_bindings(cx, "SshConfigsDialog");
     if !cx.has_global::<SshConfigDialogWindow>() {
-        cx.set_global(SshConfigDialogWindow(None));
+        cx.set_global(SshConfigDialogWindow(HashMap::new()));
     }
-    let existing = cx.global::<SshConfigDialogWindow>().0;
+    let existing = cx.global::<SshConfigDialogWindow>().0.get(&root).copied();
     if let Some(handle) = existing.and_then(|any| any.downcast::<SshConfigsDialog>()) {
         let resumed = handle.update(cx, |dialog, window, cx| {
             dialog.resume_with_root(root.clone(), window, cx);
@@ -10557,23 +10791,30 @@ pub fn open_ssh_configs_window(root: PathBuf, cx: &mut App) {
         if resumed.is_ok() {
             return;
         }
-        cx.global_mut::<SshConfigDialogWindow>().0 = None;
+        cx.global_mut::<SshConfigDialogWindow>().0.remove(&root);
     }
 
+    let project_label = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| format!("SSH Configurations — {n}"))
+        .unwrap_or_else(|| "SSH Configurations".to_string());
     let window_bounds = dialog_bounds("ssh", size(px(700.), px(480.)), cx);
+    let root_for_window = root.clone();
+    let title_for_window = project_label.clone();
     let handle = cx
         .open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("SSH Configurations")),
+                    title: Some(SharedString::from(project_label)),
                     ..Default::default()
                 }),
                 window_bounds: Some(window_bounds),
                 ..Default::default()
             },
-            |window, cx| {
-                window.set_window_title("SSH Configurations");
-                let view = cx.new(|cx| SshConfigsDialog::new(root.clone(), window, cx));
+            move |window, cx| {
+                window.set_window_title(&title_for_window);
+                let view = cx.new(|cx| SshConfigsDialog::new(root_for_window.clone(), window, cx));
                 window.activate_window();
                 view.focus_handle(cx).focus(window, cx);
                 view
@@ -10581,11 +10822,13 @@ pub fn open_ssh_configs_window(root: PathBuf, cx: &mut App) {
         )
         .log_err();
     if let Some(handle) = handle {
-        cx.global_mut::<SshConfigDialogWindow>().0 = Some(handle.into());
+        cx.global_mut::<SshConfigDialogWindow>()
+            .0
+            .insert(root, handle.into());
     }
 }
 
-pub struct RootPickerWindow(pub Option<AnyWindowHandle>);
+pub struct RootPickerWindow(pub HashMap<PathBuf, AnyWindowHandle>);
 
 impl gpui::Global for RootPickerWindow {}
 
@@ -10757,6 +11000,8 @@ impl RootPickerDialog {
             let handle = cx
                 .global::<DeployDialogWindow>()
                 .0
+                .get(&self.request.root)
+                .copied()
                 .and_then(|any| any.downcast::<DeploymentDialog>());
             if let Some(handle) = handle {
                 let applied = handle.update(cx, |dialog, window, cx| {
@@ -10777,7 +11022,9 @@ impl RootPickerDialog {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cx.has_global::<RootPickerWindow>() {
-            cx.global_mut::<RootPickerWindow>().0 = None;
+            cx.global_mut::<RootPickerWindow>()
+                .0
+                .remove(&self.request.root);
         }
         window.remove_window();
         cx.notify();
@@ -11161,9 +11408,9 @@ pub fn open_root_picker_window(
     cx: &mut App,
 ) {
     if !cx.has_global::<RootPickerWindow>() {
-        cx.set_global(RootPickerWindow(None));
+        cx.set_global(RootPickerWindow(HashMap::new()));
     }
-    let existing = cx.global::<RootPickerWindow>().0;
+    let existing = cx.global::<RootPickerWindow>().0.get(&root).copied();
     if let Some(handle) = existing.and_then(|any| any.downcast::<RootPickerDialog>()) {
         let resumed = handle.update(cx, |picker, window, cx| {
             picker.request = RootPickerRequest {
@@ -11185,9 +11432,10 @@ pub fn open_root_picker_window(
         if resumed.is_ok() {
             return;
         }
-        cx.global_mut::<RootPickerWindow>().0 = None;
+        cx.global_mut::<RootPickerWindow>().0.remove(&root);
     }
     let window_bounds = dialog_bounds("root_picker", size(px(560.), px(520.)), cx);
+    let root_key = root.clone();
     let request = RootPickerRequest {
         root,
         server,
@@ -11215,7 +11463,9 @@ pub fn open_root_picker_window(
         )
         .log_err();
     if let Some(handle) = handle {
-        cx.global_mut::<RootPickerWindow>().0 = Some(handle.into());
+        cx.global_mut::<RootPickerWindow>()
+            .0
+            .insert(root_key, handle.into());
     }
 }
 
@@ -11226,9 +11476,9 @@ pub fn open_data_sources_window(root: PathBuf, cx: &mut App) {
 pub fn open_data_sources_window_for_source(root: PathBuf, name: String, cx: &mut App) {
     register_dialog_key_bindings(cx, "DataSourceDialog");
     if !cx.has_global::<DataSourcesDialogWindow>() {
-        cx.set_global(DataSourcesDialogWindow(None));
+        cx.set_global(DataSourcesDialogWindow(HashMap::new()));
     }
-    let existing = cx.global::<DataSourcesDialogWindow>().0;
+    let existing = cx.global::<DataSourcesDialogWindow>().0.get(&root).copied();
     if let Some(handle) = existing.and_then(|any| any.downcast::<DataSourcesDialog>()) {
         let name_clone = name.clone();
         let resumed = handle.update(cx, |dialog, window, cx| {
@@ -11243,25 +11493,33 @@ pub fn open_data_sources_window_for_source(root: PathBuf, name: String, cx: &mut
         if resumed.is_ok() {
             return;
         }
-        cx.global_mut::<DataSourcesDialogWindow>().0 = None;
+        cx.global_mut::<DataSourcesDialogWindow>().0.remove(&root);
     }
 
+    let project_label = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| format!("Data Sources and Drivers — {n}"))
+        .unwrap_or_else(|| "Data Sources and Drivers".to_string());
     let window_bounds = dialog_bounds("data_sources", size(px(760.), px(640.)), cx);
     let name_clone = name.clone();
+    let root_for_window = root.clone();
+    let title_for_window = project_label.clone();
     let handle = cx
         .open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Data Sources and Drivers")),
+                    title: Some(SharedString::from(project_label)),
                     ..Default::default()
                 }),
                 window_bounds: Some(window_bounds),
                 ..Default::default()
             },
-            |window, cx| {
-                window.set_window_title("Data Sources and Drivers");
+            move |window, cx| {
+                window.set_window_title(&title_for_window);
                 let view = cx.new(|cx| {
-                    let mut dialog = DataSourcesDialog::new(root.clone(), None, window, cx);
+                    let mut dialog =
+                        DataSourcesDialog::new(root_for_window.clone(), None, window, cx);
                     dialog.seed_from_disk(window, cx);
                     if let Some(pos) = dialog.sources.iter().position(|s| s.name == name_clone) {
                         dialog.selected = Some(pos);
@@ -11276,7 +11534,9 @@ pub fn open_data_sources_window_for_source(root: PathBuf, name: String, cx: &mut
         )
         .log_err();
     if let Some(handle) = handle {
-        cx.global_mut::<DataSourcesDialogWindow>().0 = Some(handle.into());
+        cx.global_mut::<DataSourcesDialogWindow>()
+            .0
+            .insert(root, handle.into());
     }
 }
 
@@ -11303,9 +11563,9 @@ fn open_data_sources_window_seeded(
 ) {
     register_dialog_key_bindings(cx, "DataSourceDialog");
     if !cx.has_global::<DataSourcesDialogWindow>() {
-        cx.set_global(DataSourcesDialogWindow(None));
+        cx.set_global(DataSourcesDialogWindow(HashMap::new()));
     }
-    let existing = cx.global::<DataSourcesDialogWindow>().0;
+    let existing = cx.global::<DataSourcesDialogWindow>().0.get(&root).copied();
     if let Some(handle) = existing.and_then(|any| any.downcast::<DataSourcesDialog>()) {
         let resumed = handle.update(cx, |dialog, window, cx| {
             dialog.resume_with_root(root.clone(), seed.clone(), window, cx);
@@ -11315,24 +11575,32 @@ fn open_data_sources_window_seeded(
         if resumed.is_ok() {
             return;
         }
-        cx.global_mut::<DataSourcesDialogWindow>().0 = None;
+        cx.global_mut::<DataSourcesDialogWindow>().0.remove(&root);
     }
 
+    let project_label = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| format!("Data Sources and Drivers — {n}"))
+        .unwrap_or_else(|| "Data Sources and Drivers".to_string());
     let window_bounds = dialog_bounds("data_sources", size(px(760.), px(640.)), cx);
+    let root_for_window = root.clone();
+    let title_for_window = project_label.clone();
     let handle = cx
         .open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Data Sources and Drivers")),
+                    title: Some(SharedString::from(project_label)),
                     ..Default::default()
                 }),
                 window_bounds: Some(window_bounds),
                 ..Default::default()
             },
-            |window, cx| {
-                window.set_window_title("Data Sources and Drivers");
-                let view =
-                    cx.new(|cx| DataSourcesDialog::new(root.clone(), seed.clone(), window, cx));
+            move |window, cx| {
+                window.set_window_title(&title_for_window);
+                let view = cx.new(|cx| {
+                    DataSourcesDialog::new(root_for_window.clone(), seed.clone(), window, cx)
+                });
                 window.activate_window();
                 view.focus_handle(cx).focus(window, cx);
                 view
@@ -11340,7 +11608,9 @@ fn open_data_sources_window_seeded(
         )
         .log_err();
     if let Some(handle) = handle {
-        cx.global_mut::<DataSourcesDialogWindow>().0 = Some(handle.into());
+        cx.global_mut::<DataSourcesDialogWindow>()
+            .0
+            .insert(root, handle.into());
     }
 }
 
@@ -13639,6 +13909,12 @@ impl PhpPanel {
                     status_bar.add_right_item(indicator, window, cx);
                     status_bar.add_right_item(ai_indicator, window, cx);
                 });
+                cx.observe_window_activation(window, |workspace, window, cx| {
+                    if window.is_window_active() {
+                        sync_focused_workspace_globals(workspace, cx);
+                    }
+                })
+                .detach();
             }
 
             let ws_weak = workspace.weak_handle();
@@ -13649,9 +13925,17 @@ impl PhpPanel {
                     | project::Event::WorktreeOrderChanged
                     | project::Event::WorktreeRemoved(_) => {
                         init_workspace_deployment(workspace, cx);
+                        init_workspace_ai_cli(workspace, cx);
                     }
                     project::Event::WorktreeUpdatedEntries(..) => {
-                        if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
+                        let missing = resolve_deploy_root(workspace, cx).is_some_and(|root| {
+                            !cx.has_global::<DeployShared>()
+                                || cx
+                                    .global::<DeployShared>()
+                                    .for_root(&root)
+                                    .is_none_or(|s| s.servers.is_empty())
+                        });
+                        if missing {
                             init_workspace_deployment(workspace, cx);
                         }
                     }
@@ -13673,7 +13957,13 @@ impl PhpPanel {
                                 .collect();
                             if !roots.is_empty() {
                                 init_workspace_deployment_roots(&roots, cx);
-                                return cx.has_global::<DeployShared>() && !cx.global::<DeployShared>().servers.is_empty();
+                                return roots.iter().any(|r| {
+                                    cx.has_global::<DeployShared>()
+                                        && cx
+                                            .global::<DeployShared>()
+                                            .for_root(r)
+                                            .is_some_and(|s| !s.servers.is_empty())
+                                });
                             }
                         }
                         false
@@ -13760,39 +14050,13 @@ impl PhpPanel {
                 workspace.toggle_panel_focus::<PhpPanel>(window, cx);
             });
             workspace.register_action(|workspace, _: &OpenDeploymentDialog, _, cx| {
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
                 open_deployment_window(root, cx);
             });
             workspace.register_action(|workspace, _: &ToggleAutomaticUpload, _window, cx| {
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
 
@@ -13806,13 +14070,16 @@ impl PhpPanel {
                     }
                 }
 
-                let active_name = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().active.clone()
-                } else {
-                    None
-                }
-                .or_else(|| config.get("active").and_then(Value::as_str).map(str::to_string))
-                .or_else(|| config.get("default").and_then(Value::as_str).map(str::to_string));
+                let active_name = cx
+                    .has_global::<DeployShared>()
+                    .then(|| {
+                        cx.global::<DeployShared>()
+                            .for_root(&root)
+                            .and_then(|s| s.active.clone())
+                    })
+                    .flatten()
+                    .or_else(|| config.get("active").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| config.get("default").and_then(Value::as_str).map(str::to_string));
 
                 let Some(active_name) = active_name else {
                     return;
@@ -13835,35 +14102,44 @@ impl PhpPanel {
 
                 let _ = write_config_object(&config_path, &config);
 
-                if cx.has_global::<DeployShared>() {
-                    let shared = cx.global::<DeployShared>();
-                    let servers_list = shared.servers.clone();
-                    let active = shared.active.clone();
-                    let panel = shared.panel.clone();
-                    let root_val = shared.root.clone();
-                    cx.set_global(DeployShared {
+                let panel = workspace_php_panel(workspace, cx);
+                let existing_state = cx
+                    .has_global::<DeployShared>()
+                    .then(|| cx.global::<DeployShared>().for_root(&root).cloned())
+                    .flatten();
+                let servers_list = existing_state
+                    .as_ref()
+                    .map(|s| s.servers.clone())
+                    .unwrap_or_default();
+                upsert_deploy_shared_project(
+                    ProjectDeployState {
                         servers: servers_list,
-                        active: active.clone(),
+                        active: Some(active_name.clone()),
                         auto_upload: new_auto_upload,
-                        panel: panel.clone(),
-                        root: root_val,
-                    });
+                        panel: panel
+                            .as_ref()
+                            .map(|p| p.downgrade())
+                            .or_else(|| existing_state.and_then(|s| s.panel)),
+                        root: root.clone(),
+                    },
+                    true,
+                    cx,
+                );
 
-                    if let Some(panel) = panel.and_then(|p| p.upgrade()) {
-                        panel.update(cx, |panel, cx| {
-                            for s in &mut panel.remote_servers {
-                                if s.name == active_name {
-                                    s.upload_on_save = new_auto_upload;
-                                }
+                if let Some(panel) = panel {
+                    panel.update(cx, |panel, cx| {
+                        for s in &mut panel.remote_servers {
+                            if s.name == active_name {
+                                s.upload_on_save = new_auto_upload;
                             }
-                            panel.saved_message = Some(format!(
-                                "Automatic Upload: {} ({})",
-                                if new_auto_upload { "enabled" } else { "disabled" },
-                                active_name
-                            ));
-                            cx.notify();
-                        });
-                    }
+                        }
+                        panel.saved_message = Some(format!(
+                            "Automatic Upload: {} ({})",
+                            if new_auto_upload { "enabled" } else { "disabled" },
+                            active_name
+                        ));
+                        cx.notify();
+                    });
                 }
 
                 let status_msg = format!(
@@ -13875,98 +14151,52 @@ impl PhpPanel {
                 request_reload_menus(cx);
             });
             workspace.register_action(|workspace, _: &OpenDataSourcesDialog, _, cx| {
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
                 open_data_sources_window(root, cx);
             });
             workspace.register_action(|workspace, _: &OpenSshConfigsDialog, _, cx| {
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
                 open_ssh_configs_window(root, cx);
             });
             workspace.register_action(|workspace, _: &BrowseRemoteHost, window, cx| {
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| panel.select_tab(PanelTab::Remote, cx))
-                            .ok();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| panel.select_tab(PanelTab::Remote, cx));
                 }
                 workspace.reveal_panel::<PhpPanel>(window, cx);
             });
             workspace.register_action(|workspace, _: &OpenHttpClient, window, cx| {
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| panel.select_tab(PanelTab::Http, cx))
-                            .ok();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| panel.select_tab(PanelTab::Http, cx));
                 }
                 workspace.reveal_panel::<PhpPanel>(window, cx);
             });
             workspace.register_action(|workspace, _: &CreateHttpRequest, window, cx| {
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| panel.select_tab(PanelTab::Http, cx))
-                            .ok();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| panel.select_tab(PanelTab::Http, cx));
                 }
                 workspace.reveal_panel::<PhpPanel>(window, cx);
             });
             workspace.register_action(|workspace, _: &OpenDatabaseConsole, window, cx| {
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| panel.select_tab(PanelTab::Databases, cx))
-                            .ok();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| panel.select_tab(PanelTab::Databases, cx));
                 }
                 workspace.reveal_panel::<PhpPanel>(window, cx);
             });
             workspace.register_action(|workspace, _: &RunComposer, window, cx| {
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| panel.select_tab(PanelTab::Databases, cx))
-                            .ok();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| panel.select_tab(PanelTab::Databases, cx));
                 }
                 workspace.reveal_panel::<PhpPanel>(window, cx);
             });
-            workspace.register_action(|_, _: &SelectNextTab, window, cx| {
-                select_tab_cyclically(window, cx, |active| next_tab(active, 1));
+            workspace.register_action(|workspace, _: &SelectNextTab, window, cx| {
+                select_tab_cyclically(workspace, window, cx, |active| next_tab(active, 1));
             });
-            workspace.register_action(|_, _: &SelectPrevTab, window, cx| {
-                select_tab_cyclically(window, cx, |active| next_tab(active, -1));
+            workspace.register_action(|workspace, _: &SelectPrevTab, window, cx| {
+                select_tab_cyclically(workspace, window, cx, |active| next_tab(active, -1));
             });
             workspace.register_action(|workspace, action: &AddAsDataSource, _, cx| {
                 let Some(abs_path) = action.abs_path.as_deref().map(str::trim) else {
@@ -13979,15 +14209,11 @@ impl PhpPanel {
                     Ok(name) => format!("data source added '{name}'"),
                     Err(message) => format!("failed: {message}"),
                 };
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| {
-                                panel.refresh(cx);
-                                panel.saved_message = Some(outcome);
-                            })
-                            .log_err();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.refresh(cx);
+                        panel.saved_message = Some(outcome);
+                    });
                 }
             });
             workspace.register_action(|workspace, action: &DeleteDataSource, _, cx| {
@@ -13995,20 +14221,7 @@ impl PhpPanel {
                 if name.is_empty() {
                     return;
                 }
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
                 let outcome = match delete_data_source(&root, &name) {
@@ -14016,16 +14229,12 @@ impl PhpPanel {
                     Ok(false) => format!("failed: data source '{name}' not found"),
                     Err(message) => format!("failed: {message}"),
                 };
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone() {
-                        panel
-                            .update(cx, |panel, cx| {
-                                panel.refresh(cx);
-                                panel.refresh_databases(cx);
-                                panel.saved_message = Some(outcome);
-                            })
-                            .log_err();
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.refresh(cx);
+                        panel.refresh_databases(cx);
+                        panel.saved_message = Some(outcome);
+                    });
                 }
             });
             workspace.register_action(|workspace, action: &OpenSqliteDataSource, window, cx| {
@@ -14044,11 +14253,15 @@ impl PhpPanel {
             workspace.register_action(|workspace, action: &UploadToDeployServer, window, cx| {
                 let root = resolve_deploy_root(workspace, cx);
                 let Some(root) = root else { return; };
-                let default_server = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().active.clone()
-                } else {
-                    None
-                }.or_else(|| load_active_deploy_server(&root));
+                let default_server = cx
+                    .has_global::<DeployShared>()
+                    .then(|| {
+                        cx.global::<DeployShared>()
+                            .for_root(&root)
+                            .and_then(|s| s.active.clone())
+                    })
+                    .flatten()
+                    .or_else(|| load_active_deploy_server(&root));
                 let target_server = if action.choose_server {
                     None
                 } else {
@@ -14137,11 +14350,15 @@ impl PhpPanel {
             workspace.register_action(|workspace, action: &DownloadFromDeployServer, window, cx| {
                 let root = resolve_deploy_root(workspace, cx);
                 let Some(root) = root else { return; };
-                let default_server = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().active.clone()
-                } else {
-                    None
-                }.or_else(|| load_active_deploy_server(&root));
+                let default_server = cx
+                    .has_global::<DeployShared>()
+                    .then(|| {
+                        cx.global::<DeployShared>()
+                            .for_root(&root)
+                            .and_then(|s| s.active.clone())
+                    })
+                    .flatten()
+                    .or_else(|| load_active_deploy_server(&root));
                 let target_server = if action.choose_server {
                     None
                 } else {
@@ -14230,11 +14447,15 @@ impl PhpPanel {
             workspace.register_action(|workspace, action: &CompareWithDeployServer, window, cx| {
                 let root = resolve_deploy_root(workspace, cx);
                 let Some(root) = root else { return; };
-                let default_server = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().active.clone()
-                } else {
-                    None
-                }.or_else(|| load_active_deploy_server(&root));
+                let default_server = cx
+                    .has_global::<DeployShared>()
+                    .then(|| {
+                        cx.global::<DeployShared>()
+                            .for_root(&root)
+                            .and_then(|s| s.active.clone())
+                    })
+                    .flatten()
+                    .or_else(|| load_active_deploy_server(&root));
                 let target_server = if action.choose_server {
                     None
                 } else {
@@ -14269,11 +14490,15 @@ impl PhpPanel {
             workspace.register_action(|workspace, action: &SyncWithDeployServer, window, cx| {
                 let root = resolve_deploy_root(workspace, cx);
                 let Some(root) = root else { return; };
-                let default_server = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().active.clone()
-                } else {
-                    None
-                }.or_else(|| load_active_deploy_server(&root));
+                let default_server = cx
+                    .has_global::<DeployShared>()
+                    .then(|| {
+                        cx.global::<DeployShared>()
+                            .for_root(&root)
+                            .and_then(|s| s.active.clone())
+                    })
+                    .flatten()
+                    .or_else(|| load_active_deploy_server(&root));
                 let target_server = if action.choose_server {
                     None
                 } else {
@@ -14306,29 +14531,18 @@ impl PhpPanel {
                 }
             });
             workspace.register_action(|workspace, action: &UploadAllOpenFilesToDeployServer, _window, cx| {
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
 
                 let server = action.server.clone().or_else(|| {
-                    if cx.has_global::<DeployShared>() {
-                        cx.global::<DeployShared>().active.clone()
-                    } else {
-                        None
-                    }
+                    cx.has_global::<DeployShared>()
+                        .then(|| {
+                            cx.global::<DeployShared>()
+                                .for_root(&root)
+                                .and_then(|s| s.active.clone())
+                        })
+                        .flatten()
                 });
                 let Some(server) = server else {
                     return;
@@ -14356,13 +14570,11 @@ impl PhpPanel {
                 }
 
                 if open_files.is_empty() {
-                    if cx.has_global::<DeployShared>() {
-                        if let Some(panel) = cx.global::<DeployShared>().panel.clone().and_then(|p| p.upgrade()) {
-                            panel.update(cx, |panel, cx| {
-                                panel.saved_message = Some("No open files to upload".to_string());
-                                cx.notify();
-                            });
-                        }
+                    if let Some(panel) = workspace_php_panel(workspace, cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.saved_message = Some("No open files to upload".to_string());
+                            cx.notify();
+                        });
                     }
                     return;
                 }
@@ -14370,29 +14582,18 @@ impl PhpPanel {
                 execute_deploy_batch_upload(workspace, root, server, open_files, cx);
             });
             workspace.register_action(|workspace, action: &StartSshSession, _window, cx| {
-                let root = if cx.has_global::<DeployShared>() {
-                    cx.global::<DeployShared>().root.clone()
-                } else {
-                    None
-                };
-                let root = root.or_else(|| {
-                    workspace
-                        .project()
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                });
-                let Some(root) = root else {
+                let Some(root) = resolve_deploy_root(workspace, cx) else {
                     return;
                 };
 
                 let server_name = action.server.clone().or_else(|| {
-                    if cx.has_global::<DeployShared>() {
-                        cx.global::<DeployShared>().active.clone()
-                    } else {
-                        None
-                    }
+                    cx.has_global::<DeployShared>()
+                        .then(|| {
+                            cx.global::<DeployShared>()
+                                .for_root(&root)
+                                .and_then(|s| s.active.clone())
+                        })
+                        .flatten()
                 });
                 let Some(server_name) = server_name else {
                     return;
@@ -14427,23 +14628,19 @@ impl PhpPanel {
                     let _ = std::process::Command::new("osascript").args(["-e", &script]).spawn();
                 }
 
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone().and_then(|p| p.upgrade()) {
-                        panel.update(cx, |panel, cx| {
-                            panel.saved_message = Some(format!("Started SSH session for {}", server_name));
-                            cx.notify();
-                        });
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.saved_message = Some(format!("Started SSH session for {}", server_name));
+                        cx.notify();
+                    });
                 }
             });
             workspace.register_action(|workspace, _: &ConvertSchemaFileDialog, _window, cx| {
-                if cx.has_global::<DeployShared>() {
-                    if let Some(panel) = cx.global::<DeployShared>().panel.clone().and_then(|p| p.upgrade()) {
-                        panel.update(cx, |panel, cx| {
-                            panel.saved_message = Some("Convert Schema File: RELAX NG / W3C XML Schema conversion ready".to_string());
-                            cx.notify();
-                        });
-                    }
+                if let Some(panel) = workspace_php_panel(workspace, cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.saved_message = Some("Convert Schema File: RELAX NG / W3C XML Schema conversion ready".to_string());
+                        cx.notify();
+                    });
                 }
             });
             workspace.register_action(|workspace, _: &LaunchActiveAiAgent, window, cx| {
@@ -14765,24 +14962,23 @@ impl PhpPanel {
             .map(|s| s.upload_on_save)
             .unwrap_or(false);
 
-        let should_update_shared = !names.is_empty()
-            || !cx.has_global::<DeployShared>()
-            || cx.global::<DeployShared>().servers.is_empty();
-
-        if should_update_shared {
-            cx.set_global(DeployShared {
-                servers: names.clone(),
-                active: self.active_server.clone(),
-                auto_upload,
-                panel: Some(cx.weak_entity()),
-                root: self
-                    .remote_servers
-                    .first()
-                    .map(|server| server.root.clone())
-                    .or_else(|| first_root.clone()),
-            });
-        } else if cx.has_global::<DeployShared>() {
-            cx.global_mut::<DeployShared>().panel = Some(cx.weak_entity());
+        if let Some(project_root) = self
+            .remote_servers
+            .first()
+            .map(|server| server.root.clone())
+            .or_else(|| first_root.clone())
+        {
+            upsert_deploy_shared_project(
+                ProjectDeployState {
+                    servers: names.clone(),
+                    active: self.active_server.clone(),
+                    auto_upload,
+                    panel: Some(cx.weak_entity()),
+                    root: project_root,
+                },
+                false,
+                cx,
+            );
         }
     }
 
@@ -19159,7 +19355,11 @@ impl PhpPanel {
             item = item
                 .on_secondary_mouse_down(move |event, window, cx| {
                     if cx.has_global::<DeployShared>() {
-                        if let Some(panel) = cx.global::<DeployShared>().panel.clone().and_then(|p| p.upgrade()) {
+                        if let Some(panel) = cx
+                            .global::<DeployShared>()
+                            .panel_for_root(&r_root)
+                            .and_then(|p| p.upgrade())
+                        {
                             panel.update(cx, |panel, cx| {
                                 panel.deploy_remote_context_menu(
                                     r_server_name.clone(),
@@ -19549,15 +19749,19 @@ impl PhpPanel {
         self.remote_selected_file = None;
         if let Some(root) = root.as_ref() {
             let _ = save_deploy_config(root, &servers, None);
+            upsert_deploy_shared_project(
+                ProjectDeployState {
+                    servers: names,
+                    active: None,
+                    auto_upload: false,
+                    panel: Some(cx.weak_entity()),
+                    root: root.clone(),
+                },
+                true,
+                cx,
+            );
         }
         self.active_server = None;
-        cx.set_global(DeployShared {
-            servers: names,
-            active: None,
-            auto_upload: false,
-            panel: Some(cx.weak_entity()),
-            root,
-        });
         set_deploy_transfer_finished(true, "Deployment server disconnected".to_string(), cx);
         request_reload_menus(cx);
         cx.notify();
@@ -19655,13 +19859,17 @@ impl PhpPanel {
             .and_then(|name| self.remote_servers.iter().find(|s| s.name == name))
             .map(|s| s.upload_on_save)
             .unwrap_or(false);
-        cx.set_global(DeployShared {
-            servers: names.clone(),
-            active: self.active_server.clone(),
-            auto_upload,
-            panel: Some(cx.weak_entity()),
-            root: Some(root),
-        });
+        upsert_deploy_shared_project(
+            ProjectDeployState {
+                servers: names.clone(),
+                active: self.active_server.clone(),
+                auto_upload,
+                panel: Some(cx.weak_entity()),
+                root,
+            },
+            false,
+            cx,
+        );
         self.ensure_remote_selected(cx);
         cx.notify();
     }
@@ -29293,16 +29501,12 @@ const HTTP_METHODS: [&str; 9] = [
 ];
 
 fn select_tab_cyclically(
+    workspace: &Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
     next: fn(PanelTab) -> PanelTab,
 ) {
-    let Some(panel) = cx
-        .global::<DeployShared>()
-        .panel
-        .clone()
-        .and_then(|panel| panel.upgrade())
-    else {
+    let Some(panel) = workspace_php_panel(workspace, cx) else {
         return;
     };
     panel.update(cx, |panel, cx| {
@@ -29646,16 +29850,7 @@ pub struct DeployServerIndicator {
 impl DeployServerIndicator {
     fn new(workspace: WeakEntity<Workspace>, cx: &mut gpui::Context<Self>) -> Self {
         let weak = cx.weak_entity();
-        if cx.has_global::<DeployTransferGlobal>() {
-            cx.global_mut::<DeployTransferGlobal>().indicator = Some(weak);
-        } else {
-            cx.set_global(DeployTransferGlobal {
-                state: DeployTransferState::Idle,
-                indicator: Some(weak),
-                file_transfer_panel: None,
-                history: Vec::new(),
-            });
-        }
+        DeployTransferGlobal::register_indicator(weak, cx);
         cx.observe_global::<DeployShared>(|_, cx| {
             cx.notify();
         })
@@ -29704,15 +29899,25 @@ impl Render for DeployServerIndicator {
                 if !cx.has_global::<DeployShared>() {
                     return div().into_any_element();
                 }
+                let Some(ws_root) = self
+                    .workspace
+                    .upgrade()
+                    .and_then(|ws| resolve_deploy_root(ws.read(cx), cx))
+                else {
+                    return div().into_any_element();
+                };
                 let shared = cx.global::<DeployShared>();
-                if shared.servers.is_empty() {
+                let Some(project_state) = shared.for_root(&ws_root) else {
+                    return div().into_any_element();
+                };
+                if project_state.servers.is_empty() {
                     return div().into_any_element();
                 }
-                let active = shared.active.clone();
+                let active = project_state.active.clone();
                 let active_name = active
                     .clone()
                     .unwrap_or_else(|| "no server".to_string());
-                let auto_enabled = active.is_some() && shared.auto_upload;
+                let auto_enabled = active.is_some() && project_state.auto_upload;
                 let auto_suffix = if auto_enabled { " (auto)" } else { "" };
 
                 let trigger = Button::new(
@@ -29735,18 +29940,20 @@ impl Render for DeployServerIndicator {
                     "No default deployment server selected\nClick to choose a server".to_string()
                 }));
 
+                let menu_root = ws_root.clone();
                 PopoverMenu::new("deploy-server-menu")
                     .trigger(trigger)
-                    .menu(|window, cx| {
+                    .menu(move |window, cx| {
                         let shared = if cx.has_global::<DeployShared>() {
                             cx.global::<DeployShared>()
                         } else {
                             return None;
                         };
-                        let servers = shared.servers.clone();
-                        let active = shared.active.clone();
-                        let root = shared.root.clone();
-                        let is_auto_upload = shared.auto_upload;
+                        let project_state = shared.for_root(&menu_root)?;
+                        let servers = project_state.servers.clone();
+                        let active = project_state.active.clone();
+                        let root = project_state.root.clone();
+                        let is_auto_upload = project_state.auto_upload;
                         Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                             if let Some(active_server) = active.as_ref() {
                                 let s_deploy = active_server.clone();
@@ -29821,43 +30028,52 @@ impl Render for DeployServerIndicator {
 
                             menu = menu.separator();
 
-                            // Server selection list (switches default active server without opening Remote Host panel)
+                            // Server selection list (switches default active server for THIS project only)
                             for server in servers.iter() {
                                 let is_active = active.as_deref() == Some(server.as_str());
                                 let server_name = server.clone();
+                                let server_root = root.clone();
                                 let entry = ui::ContextMenuEntry::new(server.clone())
                                     .toggleable(ui::IconPosition::Start, is_active)
                                     .handler(move |_window: &mut Window, cx: &mut App| {
-                                        set_active_deployment_server(Some(server_name.clone()), cx);
+                                        set_active_deployment_server_for_root(
+                                            Some(server_root.clone()),
+                                            Some(server_name.clone()),
+                                            cx,
+                                        );
                                     });
                                 menu = menu.item(entry);
                             }
                             menu = menu.separator();
+                            let clear_root = root.clone();
                             menu = menu.item(
                                 ui::ContextMenuEntry::new("<no default server>")
                                     .toggleable(ui::IconPosition::Start, active.is_none())
                                     .handler(move |_window, cx| {
-                                        set_active_deployment_server(None, cx);
+                                        set_active_deployment_server_for_root(
+                                            Some(clear_root.clone()),
+                                            None,
+                                            cx,
+                                        );
                                     }),
                             );
 
-                            if let Some(root) = root.clone() {
-                                menu = menu.separator();
-                                menu = menu.item(
-                                    ContextMenuEntry::new("File Transfer Log & Console…")
-                                        .icon(IconName::ListTree)
-                                        .handler(move |window, cx| {
-                                            window.dispatch_action(Box::new(OpenFileTransferLog), cx);
-                                        }),
-                                );
-                                menu = menu.item(
-                                    ContextMenuEntry::new("Deployment Configuration…")
-                                        .icon(IconName::Settings)
-                                        .handler(move |_window, cx| {
-                                            open_deployment_window(root.clone(), cx);
-                                        }),
-                                );
-                            }
+                            menu = menu.separator();
+                            menu = menu.item(
+                                ContextMenuEntry::new("File Transfer Log & Console…")
+                                    .icon(IconName::ListTree)
+                                    .handler(move |window, cx| {
+                                        window.dispatch_action(Box::new(OpenFileTransferLog), cx);
+                                    }),
+                            );
+                            let config_root = root.clone();
+                            menu = menu.item(
+                                ContextMenuEntry::new("Deployment Configuration…")
+                                    .icon(IconName::Settings)
+                                    .handler(move |_window, cx| {
+                                        open_deployment_window(config_root.clone(), cx);
+                                    }),
+                            );
                             menu
                         }))
                     })
@@ -29875,11 +30091,24 @@ impl StatusItemView for DeployServerIndicator {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
+        let ws_root = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| resolve_deploy_root(ws.read(cx), cx));
+        let needs_init = match ws_root.as_deref() {
+            Some(root) => !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().for_root(root).is_none(),
+            None => false,
+        };
+        if needs_init {
             let ws_weak = self.workspace.clone();
             cx.defer(move |cx| {
-                if !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().servers.is_empty() {
-                    if let Some(ws) = ws_weak.upgrade() {
+                if let Some(ws) = ws_weak.upgrade() {
+                    let root_now = resolve_deploy_root(ws.read(cx), cx);
+                    let still_missing = match root_now.as_deref() {
+                        Some(root) => !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().for_root(root).is_none(),
+                        None => false,
+                    };
+                    if still_missing {
                         let roots = ws
                             .read(cx)
                             .project()
@@ -29926,9 +30155,32 @@ impl Default for AiCliConfig {
     }
 }
 
+#[derive(Clone, Default)]
 pub struct AiCliShared {
     pub agent: String,
     pub root: Option<PathBuf>,
+    pub by_root: HashMap<PathBuf, String>,
+}
+
+impl AiCliShared {
+    pub fn agent_for_root(&self, root: Option<&Path>) -> Option<String> {
+        if let Some(root) = root {
+            if let Some(agent) = self.by_root.get(root) {
+                return Some(agent.clone());
+            }
+        }
+        (!self.agent.is_empty()).then(|| self.agent.clone())
+    }
+
+    pub fn set_for_root(&mut self, root: Option<PathBuf>, agent: String, make_focused: bool) {
+        if let Some(ref root_path) = root {
+            self.by_root.insert(root_path.clone(), agent.clone());
+        }
+        if make_focused || self.root.is_none() || self.root == root {
+            self.agent = agent;
+            self.root = root;
+        }
+    }
 }
 
 impl gpui::Global for AiCliShared {}
@@ -30045,26 +30297,26 @@ pub fn save_ai_cli_config(root: &Option<PathBuf>, cfg: &AiCliConfig) {
 pub fn init_workspace_ai_cli(workspace: &Workspace, cx: &mut Context<Workspace>) {
     let root = resolve_deploy_root(workspace, cx);
     let cfg = load_ai_cli_config(&root);
-    cx.set_global(AiCliShared {
-        agent: cfg.agent,
-        root,
-    });
+    let mut next = if cx.has_global::<AiCliShared>() {
+        cx.global::<AiCliShared>().clone()
+    } else {
+        AiCliShared::default()
+    };
+    next.set_for_root(root, cfg.agent, true);
+    cx.set_global(next);
 }
 
 pub fn set_active_ai_agent(agent: String, root: Option<PathBuf>, cx: &mut App) {
     let mut cfg = load_ai_cli_config(&root);
     cfg.agent = agent.clone();
     save_ai_cli_config(&root, &cfg);
-    if cx.has_global::<AiCliShared>() {
-        let shared = cx.global_mut::<AiCliShared>();
-        shared.agent = agent;
-        shared.root = root;
+    let mut next = if cx.has_global::<AiCliShared>() {
+        cx.global::<AiCliShared>().clone()
     } else {
-        cx.set_global(AiCliShared {
-            agent,
-            root,
-        });
-    }
+        AiCliShared::default()
+    };
+    next.set_for_root(root, agent, false);
+    cx.set_global(next);
 }
 
 pub fn launch_active_ai_agent(
@@ -30474,18 +30726,27 @@ pub struct AiCliIndicator {
 }
 
 impl AiCliIndicator {
-    fn new(workspace: WeakEntity<Workspace>, _cx: &mut gpui::Context<Self>) -> Self {
+    fn new(workspace: WeakEntity<Workspace>, cx: &mut gpui::Context<Self>) -> Self {
+        cx.observe_global::<AiCliShared>(|_, cx| {
+            cx.notify();
+        })
+        .detach();
         Self { workspace }
     }
 }
 
 impl Render for AiCliIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (current_agent, current_root) = if cx.has_global::<AiCliShared>() {
-            let shared = cx.global::<AiCliShared>();
-            (shared.agent.clone(), shared.root.clone())
+        let ws_root = self
+            .workspace
+            .upgrade()
+            .and_then(|ws| resolve_deploy_root(ws.read(cx), cx));
+        let current_agent = if cx.has_global::<AiCliShared>() {
+            cx.global::<AiCliShared>()
+                .agent_for_root(ws_root.as_deref())
+                .unwrap_or_else(|| load_ai_cli_config(&ws_root).agent)
         } else {
-            (detect_default_ai_agent(), None)
+            load_ai_cli_config(&ws_root).agent
         };
 
         let display_name = ai_agent_display_name(&current_agent);
@@ -30498,19 +30759,21 @@ impl Render for AiCliIndicator {
 
         let ws = self.workspace.clone();
         let ind_weak = cx.weak_entity();
+        let menu_root = ws_root.clone();
 
         PopoverMenu::new("ai-cli-menu")
             .trigger(trigger)
             .menu(move |window, cx| {
+                let root = menu_root.clone().or_else(|| {
+                    ws.upgrade()
+                        .and_then(|workspace| resolve_deploy_root(workspace.read(cx), cx))
+                });
                 let current_agent = if cx.has_global::<AiCliShared>() {
-                    cx.global::<AiCliShared>().agent.clone()
+                    cx.global::<AiCliShared>()
+                        .agent_for_root(root.as_deref())
+                        .unwrap_or_else(|| current_agent.clone())
                 } else {
                     current_agent.clone()
-                };
-                let root = if cx.has_global::<AiCliShared>() {
-                    cx.global::<AiCliShared>().root.clone()
-                } else {
-                    current_root.clone()
                 };
 
                 let r_launch = root.clone();
@@ -33467,5 +33730,58 @@ Host web1
         assert_eq!(DEPLOY_MNEMONICS[10], 'A');
         assert_eq!(DEPLOY_MNEMONICS[11], 'B');
         assert_eq!(DEPLOY_MNEMONICS[35], 'Z');
+    }
+
+    #[test]
+    fn two_projects_maintain_isolated_deploy_and_ai_state() {
+        let root_a = PathBuf::from("/tmp/project-a");
+        let root_b = PathBuf::from("/tmp/project-b");
+
+        let mut deploy = DeployShared::default();
+        deploy.upsert_project(
+            ProjectDeployState {
+                servers: vec!["ftp-a".to_string(), "staging-a".to_string()],
+                active: Some("ftp-a".to_string()),
+                auto_upload: true,
+                panel: None,
+                root: root_a.clone(),
+            },
+            true,
+        );
+        deploy.upsert_project(
+            ProjectDeployState {
+                servers: vec!["ftp-b".to_string()],
+                active: Some("ftp-b".to_string()),
+                auto_upload: false,
+                panel: None,
+                root: root_b.clone(),
+            },
+            true,
+        );
+
+        // Opening Project B must NOT overwrite Project A's stored state.
+        let state_a = deploy.for_root(&root_a).expect("project A state preserved");
+        assert_eq!(state_a.servers, vec!["ftp-a", "staging-a"]);
+        assert_eq!(state_a.active.as_deref(), Some("ftp-a"));
+        assert!(state_a.auto_upload);
+
+        let state_b = deploy.for_root(&root_b).expect("project B state preserved");
+        assert_eq!(state_b.servers, vec!["ftp-b"]);
+        assert_eq!(state_b.active.as_deref(), Some("ftp-b"));
+        assert!(!state_b.auto_upload);
+
+        // Focused menu mirror tracks Project B, then switches back to Project A cleanly on focus.
+        assert_eq!(deploy.active.as_deref(), Some("ftp-b"));
+        assert!(deploy.set_focused_root(&root_a));
+        assert_eq!(deploy.active.as_deref(), Some("ftp-a"));
+        assert!(deploy.auto_upload);
+        assert_eq!(deploy.for_root(&root_b).unwrap().active.as_deref(), Some("ftp-b"));
+
+        // AI CLI state is also isolated per project root.
+        let mut ai = AiCliShared::default();
+        ai.set_for_root(Some(root_a.clone()), "claude".to_string(), true);
+        ai.set_for_root(Some(root_b.clone()), "codex".to_string(), true);
+        assert_eq!(ai.agent_for_root(Some(&root_a)).as_deref(), Some("claude"));
+        assert_eq!(ai.agent_for_root(Some(&root_b)).as_deref(), Some("codex"));
     }
 }
