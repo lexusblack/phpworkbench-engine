@@ -1,5 +1,6 @@
 use gpui::*;
 use ui::{prelude::*, Tooltip};
+use project::Project;
 use workspace::dock::{DockPosition, Panel, PanelEvent};
 use workspace::Workspace;
 use crate::{
@@ -8,7 +9,9 @@ use crate::{
 };
 
 pub struct FileTransferPanel {
+    #[allow(dead_code)]
     workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
     focus_handle: FocusHandle,
     active_server_filter: Option<String>,
     scroll_handle: ScrollHandle,
@@ -82,6 +85,7 @@ impl FileTransferPanel {
                 .detach();
                 Self {
                     workspace: workspace.weak_handle(),
+                    project: workspace.project().clone(),
                     focus_handle,
                     active_server_filter: None,
                     scroll_handle: ScrollHandle::new(),
@@ -93,10 +97,7 @@ impl FileTransferPanel {
 
 impl Render for FileTransferPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ws_root = self
-            .workspace
-            .upgrade()
-            .and_then(|ws| crate::resolve_deploy_root(ws.read(cx), cx));
+        let ws_root = crate::resolve_deploy_root_from_project(self.project.read(cx), cx);
         let (history, active_server, is_auto_upload, transfer_state) = if cx.has_global::<DeployTransferGlobal>() {
             let global = cx.global::<DeployTransferGlobal>();
             let project_state = cx

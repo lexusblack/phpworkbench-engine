@@ -4681,11 +4681,7 @@ fn select_transfer_indicators(
         let matched: Vec<Entity<DeployServerIndicator>> = live
             .iter()
             .filter(|ind| {
-                ind.read(cx)
-                    .workspace
-                    .upgrade()
-                    .and_then(|ws| resolve_deploy_root(ws.read(cx), cx))
-                    .as_deref()
+                resolve_deploy_root_from_project(ind.read(cx).project.read(cx), cx).as_deref()
                     == Some(target_root)
             })
             .cloned()
@@ -5924,14 +5920,12 @@ impl Render for FileTransferLogModal {
     }
 }
 
-pub(crate) fn resolve_deploy_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
-    let worktrees: Vec<PathBuf> = workspace
-        .project()
-        .read(cx)
+pub(crate) fn resolve_deploy_root_from_project(project: &Project, cx: &App) -> Option<PathBuf> {
+    let worktrees: Vec<PathBuf> = project
         .visible_worktrees(cx)
         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
         .collect();
-    // Prefer a worktree in THIS workspace that already has project config;
+    // Prefer a worktree in THIS project that already has project config;
     // never fall back to another window's global root.
     for root in &worktrees {
         if root.join(".phpworkbench/deploy.json").is_file()
@@ -5943,6 +5937,10 @@ pub(crate) fn resolve_deploy_root(workspace: &Workspace, cx: &App) -> Option<Pat
         }
     }
     worktrees.into_iter().next()
+}
+
+pub(crate) fn resolve_deploy_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    resolve_deploy_root_from_project(workspace.project().read(cx), cx)
 }
 
 fn workspace_php_panel(workspace: &Workspace, cx: &App) -> Option<Entity<PhpPanel>> {
@@ -13902,9 +13900,10 @@ impl PhpPanel {
             init_workspace_deployment(workspace, cx);
             init_workspace_ai_cli(workspace, cx);
 
+            let project = workspace.project().clone();
             if let Some(window) = window {
-                let indicator = cx.new(|cx| DeployServerIndicator::new(workspace.weak_handle(), cx));
-                let ai_indicator = cx.new(|cx| AiCliIndicator::new(workspace.weak_handle(), cx));
+                let indicator = cx.new(|cx| DeployServerIndicator::new(workspace.weak_handle(), project.clone(), cx));
+                let ai_indicator = cx.new(|cx| AiCliIndicator::new(workspace.weak_handle(), project.clone(), cx));
                 workspace.status_bar().update(cx, |status_bar, cx| {
                     status_bar.add_right_item(indicator, window, cx);
                     status_bar.add_right_item(ai_indicator, window, cx);
@@ -13918,7 +13917,6 @@ impl PhpPanel {
             }
 
             let ws_weak = workspace.weak_handle();
-            let project = workspace.project().clone();
             cx.subscribe(&project, |workspace, _project, event: &project::Event, cx| {
                 match event {
                     project::Event::WorktreeAdded(_)
@@ -29843,12 +29841,18 @@ fn empty_state(
 }
 
 pub struct DeployServerIndicator {
+    #[allow(dead_code)]
     workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
     pub transfer_state: DeployTransferState,
 }
 
 impl DeployServerIndicator {
-    fn new(workspace: WeakEntity<Workspace>, cx: &mut gpui::Context<Self>) -> Self {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Self {
         let weak = cx.weak_entity();
         DeployTransferGlobal::register_indicator(weak, cx);
         cx.observe_global::<DeployShared>(|_, cx| {
@@ -29857,6 +29861,7 @@ impl DeployServerIndicator {
         .detach();
         Self {
             workspace,
+            project,
             transfer_state: DeployTransferState::Idle,
         }
     }
@@ -29899,10 +29904,7 @@ impl Render for DeployServerIndicator {
                 if !cx.has_global::<DeployShared>() {
                     return div().into_any_element();
                 }
-                let Some(ws_root) = self
-                    .workspace
-                    .upgrade()
-                    .and_then(|ws| resolve_deploy_root(ws.read(cx), cx))
+                let Some(ws_root) = resolve_deploy_root_from_project(self.project.read(cx), cx)
                 else {
                     return div().into_any_element();
                 };
@@ -30091,38 +30093,27 @@ impl StatusItemView for DeployServerIndicator {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ws_root = self
-            .workspace
-            .upgrade()
-            .and_then(|ws| resolve_deploy_root(ws.read(cx), cx));
-        let needs_init = match ws_root.as_deref() {
-            Some(root) => !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().for_root(root).is_none(),
-            None => false,
-        };
-        if needs_init {
-            let ws_weak = self.workspace.clone();
-            cx.defer(move |cx| {
-                if let Some(ws) = ws_weak.upgrade() {
-                    let root_now = resolve_deploy_root(ws.read(cx), cx);
-                    let still_missing = match root_now.as_deref() {
-                        Some(root) => !cx.has_global::<DeployShared>() || cx.global::<DeployShared>().for_root(root).is_none(),
-                        None => false,
-                    };
-                    if still_missing {
-                        let roots = ws
-                            .read(cx)
-                            .project()
-                            .read(cx)
-                            .visible_worktrees(cx)
-                            .map(|w| w.read(cx).abs_path().to_path_buf())
-                            .collect::<Vec<_>>();
-                        if !roots.is_empty() {
-                            init_workspace_deployment_roots(&roots, cx);
-                        }
-                    }
+        let project = self.project.clone();
+        cx.defer(move |cx| {
+            let root_now = resolve_deploy_root_from_project(project.read(cx), cx);
+            let still_missing = match root_now.as_deref() {
+                Some(root) => {
+                    !cx.has_global::<DeployShared>()
+                        || cx.global::<DeployShared>().for_root(root).is_none()
                 }
-            });
-        }
+                None => false,
+            };
+            if still_missing {
+                let roots = project
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .map(|w| w.read(cx).abs_path().to_path_buf())
+                    .collect::<Vec<_>>();
+                if !roots.is_empty() {
+                    init_workspace_deployment_roots(&roots, cx);
+                }
+            }
+        });
     }
 
     fn hide_setting(&self, _cx: &App) -> Option<workspace::HideStatusItem> {
@@ -30723,24 +30714,26 @@ pub fn open_ai_cli_settings(
 
 pub struct AiCliIndicator {
     workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
 }
 
 impl AiCliIndicator {
-    fn new(workspace: WeakEntity<Workspace>, cx: &mut gpui::Context<Self>) -> Self {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Self {
         cx.observe_global::<AiCliShared>(|_, cx| {
             cx.notify();
         })
         .detach();
-        Self { workspace }
+        Self { workspace, project }
     }
 }
 
 impl Render for AiCliIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ws_root = self
-            .workspace
-            .upgrade()
-            .and_then(|ws| resolve_deploy_root(ws.read(cx), cx));
+        let ws_root = resolve_deploy_root_from_project(self.project.read(cx), cx);
         let current_agent = if cx.has_global::<AiCliShared>() {
             cx.global::<AiCliShared>()
                 .agent_for_root(ws_root.as_deref())
@@ -30758,16 +30751,16 @@ impl Render for AiCliIndicator {
             )));
 
         let ws = self.workspace.clone();
+        let project = self.project.clone();
         let ind_weak = cx.weak_entity();
         let menu_root = ws_root.clone();
 
         PopoverMenu::new("ai-cli-menu")
             .trigger(trigger)
             .menu(move |window, cx| {
-                let root = menu_root.clone().or_else(|| {
-                    ws.upgrade()
-                        .and_then(|workspace| resolve_deploy_root(workspace.read(cx), cx))
-                });
+                let root = menu_root
+                    .clone()
+                    .or_else(|| resolve_deploy_root_from_project(project.read(cx), cx));
                 let current_agent = if cx.has_global::<AiCliShared>() {
                     cx.global::<AiCliShared>()
                         .agent_for_root(root.as_deref())
