@@ -105,8 +105,10 @@ pub enum MergeSection {
 
 #[derive(Debug, Clone)]
 pub struct ThreeWayRevisions {
+    pub left_badge: String,
     pub left_label: String,
     pub left_details: String,
+    pub right_badge: String,
     pub right_label: String,
     pub right_details: String,
     pub base_text: String,
@@ -449,13 +451,42 @@ fn git_stdout(work_dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-fn detect_merge_source_label(work_dir: &Path) -> (String, String) {
+/// Parses Git's `MERGE_MSG` first line to distinguish a remote pull/merge from a local branch merge.
+/// Returns `(display_ref, is_remote)`.
+fn parse_merge_msg_source(first_line: &str, default_remote: &str) -> Option<(String, bool)> {
+    let start = first_line.find('\'')?;
+    let rest = &first_line[start + 1..];
+    let end = rest.find('\'')?;
+    let branch = rest[..end].trim();
+    if branch.is_empty() {
+        return None;
+    }
+    let after = &rest[end + 1..];
+    let is_remote_tracking = first_line.contains("remote-tracking branch");
+    let is_of_remote = after.trim_start().starts_with("of ");
+    if is_remote_tracking {
+        return Some((branch.to_string(), true));
+    }
+    if is_of_remote {
+        let display = if branch.contains('/') {
+            branch.to_string()
+        } else {
+            format!("{default_remote}/{branch}")
+        };
+        return Some((display, true));
+    }
+    Some((branch.to_string(), false))
+}
+
+fn detect_merge_source_label(work_dir: &Path, current_branch: &str) -> (String, String, bool, bool) {
     let git_dir = git_stdout(work_dir, &["rev-parse", "--git-dir"])
         .map(|s| {
             let p = PathBuf::from(s.trim());
             if p.is_absolute() { p } else { work_dir.join(p) }
         })
         .unwrap_or_else(|| work_dir.join(".git"));
+
+    let is_rebase = git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir();
 
     // Check MERGE_HEAD / REBASE_HEAD / CHERRY_PICK_HEAD for commit details.
     let head_ref = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"]
@@ -468,16 +499,21 @@ fn detect_merge_source_label(work_dir: &Path) -> (String, String) {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    // Try extracting branch name from MERGE_MSG (e.g., "Merge branch 'foo' into bar")
+    let default_remote = git_stdout(
+        work_dir,
+        &["config", "--get", &format!("branch.{current_branch}.remote")],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "origin".to_string());
+
+    // Try extracting branch name & remote origin from MERGE_MSG.
     if let Ok(merge_msg) = std::fs::read_to_string(git_dir.join("MERGE_MSG")) {
         if let Some(first_line) = merge_msg.lines().next() {
-            if let Some(start) = first_line.find('\'') {
-                if let Some(end) = first_line[start + 1..].find('\'') {
-                    let branch = &first_line[start + 1..start + 1 + end];
-                    if !branch.is_empty() {
-                        return (branch.to_string(), details);
-                    }
-                }
+            if let Some((source_ref, is_remote)) =
+                parse_merge_msg_source(first_line, &default_remote)
+            {
+                return (source_ref, details, is_remote, is_rebase);
             }
         }
     }
@@ -486,22 +522,20 @@ fn detect_merge_source_label(work_dir: &Path) -> (String, String) {
         if let Some(named) = git_stdout(work_dir, &["name-rev", "--name-only", "--no-undefined", r]) {
             let trimmed = named.trim();
             if !trimmed.is_empty() && trimmed != "undefined" {
-                let clean = trimmed
-                    .strip_prefix("remotes/origin/")
-                    .or_else(|| trimmed.strip_prefix("remotes/"))
-                    .unwrap_or(trimmed);
-                return (clean.to_string(), details);
+                let is_remote = trimmed.starts_with("remotes/");
+                let clean = trimmed.strip_prefix("remotes/").unwrap_or(trimmed);
+                return (clean.to_string(), details, is_remote, is_rebase);
             }
         }
         if let Some(sha) = git_stdout(work_dir, &["rev-parse", "--short", r]) {
             let trimmed = sha.trim();
             if !trimmed.is_empty() {
-                return (trimmed.to_string(), details);
+                return (trimmed.to_string(), details, false, is_rebase);
             }
         }
     }
 
-    ("Theirs".to_string(), details)
+    ("Theirs".to_string(), details, false, is_rebase)
 }
 
 pub fn load_three_way_revisions(work_dir: &Path, rel_path: &str) -> ThreeWayRevisions {
@@ -513,7 +547,8 @@ pub fn load_three_way_revisions(work_dir: &Path, rel_path: &str) -> ThreeWayRevi
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let (mut right_branch, right_details) = detect_merge_source_label(work_dir);
+    let (mut right_branch, right_details, right_is_remote, is_rebase) =
+        detect_merge_source_label(work_dir, &left_branch);
 
     let stage1 = git_stdout(work_dir, &["show", &format!(":1:{rel_path}")]);
     let stage2 = git_stdout(work_dir, &["show", &format!(":2:{rel_path}")]);
@@ -544,10 +579,35 @@ pub fn load_three_way_revisions(work_dir: &Path, rel_path: &str) -> ThreeWayRevi
 
     let left_name = left_label_override.unwrap_or(left_branch);
 
+    let (left_badge, left_label, right_badge, right_label) = if is_rebase {
+        (
+            "Target".to_string(),
+            format!("Changes from {left_name}"),
+            "Local".to_string(),
+            format!("Rebased commit ({right_branch})"),
+        )
+    } else if right_is_remote {
+        (
+            "Local".to_string(),
+            format!("Your changes ({left_name})"),
+            "Server".to_string(),
+            format!("Remote changes ({right_branch})"),
+        )
+    } else {
+        (
+            "Local".to_string(),
+            format!("Your changes ({left_name})"),
+            "Incoming".to_string(),
+            format!("Changes from {right_branch}"),
+        )
+    };
+
     ThreeWayRevisions {
-        left_label: format!("Changes from {left_name}"),
+        left_badge,
+        left_label,
         left_details,
-        right_label: format!("Changes from {right_branch}"),
+        right_badge,
+        right_label,
         right_details,
         base_text,
         left_text,
@@ -1295,16 +1355,26 @@ impl Render for MergeRevisionsWindow {
         let has_undo = !self.undo_stack.is_empty();
         let is_full_edit = self.full_result_editor.is_some();
 
+        let left_badge = self
+            .revisions
+            .as_ref()
+            .map(|r| r.left_badge.clone())
+            .unwrap_or_else(|| "Local".to_string());
         let left_label = self
             .revisions
             .as_ref()
             .map(|r| r.left_label.clone())
-            .unwrap_or_else(|| "Changes from Local".to_string());
+            .unwrap_or_else(|| "Your changes (Local)".to_string());
+        let right_badge = self
+            .revisions
+            .as_ref()
+            .map(|r| r.right_badge.clone())
+            .unwrap_or_else(|| "Server".to_string());
         let right_label = self
             .revisions
             .as_ref()
             .map(|r| r.right_label.clone())
-            .unwrap_or_else(|| "Changes from Remote".to_string());
+            .unwrap_or_else(|| "Remote changes (Server)".to_string());
         let left_details = self
             .revisions
             .as_ref()
@@ -1541,14 +1611,25 @@ impl Render for MergeRevisionsWindow {
                                 .min_w_0()
                                 .items_center()
                                 .justify_between()
+                                .gap_1p5()
                                 .px_3()
                                 .py_1()
                                 .child(
-                                    Label::new(left_label.clone())
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::SEMIBOLD)
-                                        .color(Color::Default)
-                                        .truncate(),
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Chip::new(left_badge.clone())
+                                                .label_color(Color::Success),
+                                        )
+                                        .child(
+                                            Label::new(left_label.clone())
+                                                .size(LabelSize::Small)
+                                                .weight(FontWeight::SEMIBOLD)
+                                                .color(Color::Default)
+                                                .truncate(),
+                                        ),
                                 )
                                 .when(!left_details.is_empty(), |this| {
                                     this.child(
@@ -1610,14 +1691,25 @@ impl Render for MergeRevisionsWindow {
                                 .min_w_0()
                                 .items_center()
                                 .justify_between()
+                                .gap_1p5()
                                 .px_3()
                                 .py_1()
                                 .child(
-                                    Label::new(right_label.clone())
-                                        .size(LabelSize::Small)
-                                        .weight(FontWeight::SEMIBOLD)
-                                        .color(Color::Default)
-                                        .truncate(),
+                                    h_flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Chip::new(right_badge.clone())
+                                                .label_color(Color::Warning),
+                                        )
+                                        .child(
+                                            Label::new(right_label.clone())
+                                                .size(LabelSize::Small)
+                                                .weight(FontWeight::SEMIBOLD)
+                                                .color(Color::Default)
+                                                .truncate(),
+                                        ),
                                 )
                                 .when(!right_details.is_empty(), |this| {
                                     this.child(
@@ -2200,22 +2292,32 @@ impl Render for MergeRevisionsWindow {
                             .items_center()
                             .gap_2()
                             .child(
-                                Button::new("merge-accept-left-all", "Accept Left")
-                                    .style(ButtonStyle::Outlined)
-                                    .disabled(self.loading || self.applying)
-                                    .tooltip(Tooltip::text("Use Left version for all changes and conflicts"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.accept_all_left(cx);
-                                    })),
+                                Button::new(
+                                    "merge-accept-left-all",
+                                    format!("Accept Left ({left_badge})"),
+                                )
+                                .style(ButtonStyle::Outlined)
+                                .disabled(self.loading || self.applying)
+                                .tooltip(Tooltip::text(format!(
+                                    "Use {left_label} for all changes and conflicts"
+                                )))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.accept_all_left(cx);
+                                })),
                             )
                             .child(
-                                Button::new("merge-accept-right-all", "Accept Right")
-                                    .style(ButtonStyle::Outlined)
-                                    .disabled(self.loading || self.applying)
-                                    .tooltip(Tooltip::text("Use Right version for all changes and conflicts"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.accept_all_right(cx);
-                                    })),
+                                Button::new(
+                                    "merge-accept-right-all",
+                                    format!("Accept Right ({right_badge})"),
+                                )
+                                .style(ButtonStyle::Outlined)
+                                .disabled(self.loading || self.applying)
+                                .tooltip(Tooltip::text(format!(
+                                    "Use {right_label} for all changes and conflicts"
+                                )))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.accept_all_right(cx);
+                                })),
                             ),
                     )
                     .child(
@@ -2324,5 +2426,27 @@ mod tests {
         assert_eq!(right, "before\ntheirs1\nafter\n");
         assert_eq!(ll.as_deref(), Some("HEAD"));
         assert_eq!(rl.as_deref(), Some("feature-x"));
+    }
+
+    #[test]
+    fn parses_merge_msg_local_vs_remote_sources() {
+        assert_eq!(
+            parse_merge_msg_source(
+                "Merge branch 'Branch_5_0' of git.newsystems.pl:lexusblack/newsystems into Branch_5_0",
+                "origin",
+            ),
+            Some(("origin/Branch_5_0".to_string(), true))
+        );
+        assert_eq!(
+            parse_merge_msg_source(
+                "Merge remote-tracking branch 'origin/Branch_5_0' into Branch_5_0",
+                "origin",
+            ),
+            Some(("origin/Branch_5_0".to_string(), true))
+        );
+        assert_eq!(
+            parse_merge_msg_source("Merge branch 'feature-x' into Branch_5_0", "origin"),
+            Some(("feature-x".to_string(), false))
+        );
     }
 }
