@@ -278,10 +278,7 @@ fn main() {
     match util::get_zed_cli_path() {
         Ok(path) => askpass::set_askpass_program(path),
         Err(err) => {
-            eprintln!("Error: {}", err);
-            if std::option_env!("ZED_BUNDLE").is_some() {
-                process::exit(1);
-            }
+            eprintln!("Warning: {}", err);
         }
     }
 
