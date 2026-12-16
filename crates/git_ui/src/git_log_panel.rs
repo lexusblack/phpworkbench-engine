@@ -674,6 +674,27 @@ impl GitLogPanel {
                         this.show_toast(success_msg, false, cx);
                     }
                     Err(combined) => {
+                        if let Some(conflict) =
+                            crate::worktree_conflict_modal::parse_worktree_in_use_error(&combined)
+                        {
+                            if let Some(main_dir) = this.repo_root.clone() {
+                                let panel_weak = cx.entity().downgrade();
+                                crate::worktree_conflict_modal::WorktreeBranchConflictModal::open(
+                                    workspace,
+                                    repo,
+                                    main_dir,
+                                    conflict,
+                                    Some(Box::new(move |_window, cx| {
+                                        if let Some(p) = panel_weak.upgrade() {
+                                            p.update(cx, |p, cx| p.refresh_all(cx));
+                                        }
+                                    })),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
                         let kind = crate::update_project_dialog::detect_pull_error_kind(&combined);
                         if kind == crate::update_project_dialog::PullErrorKind::Conflicts {
                             this.refresh_all(cx);
@@ -922,6 +943,27 @@ impl GitLogPanel {
                             (true, false) => stdout,
                             (true, true) => format!("{action_label} failed"),
                         };
+                        if let Some(conflict) =
+                            crate::worktree_conflict_modal::parse_worktree_in_use_error(&combined)
+                        {
+                            if let Some(main_dir) = this.repo_root.clone() {
+                                let panel_weak = cx.entity().downgrade();
+                                crate::worktree_conflict_modal::WorktreeBranchConflictModal::open(
+                                    workspace,
+                                    repo,
+                                    main_dir,
+                                    conflict,
+                                    Some(Box::new(move |_window, cx| {
+                                        if let Some(p) = panel_weak.upgrade() {
+                                            p.update(cx, |p, cx| p.refresh_all(cx));
+                                        }
+                                    })),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
                         if crate::update_project_dialog::detect_pull_error_kind(&combined)
                             == crate::update_project_dialog::PullErrorKind::Conflicts
                         {

@@ -61,6 +61,7 @@ pub mod update_project_dialog;
 pub mod manage_remotes_dialog;
 pub mod conflicts_dialog;
 pub mod merge_revisions_window;
+pub mod worktree_conflict_modal;
 pub(crate) mod remote_output;
 pub mod repository_selector;
 pub mod solo_diff_view;

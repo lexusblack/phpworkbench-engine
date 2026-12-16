@@ -824,6 +824,7 @@ impl PhpStormBranchPopup {
         cx: &mut Context<Self>,
     ) {
         let workspace = self.workspace.clone();
+        let repository = self.repository.clone();
         cx.spawn(async move |_, cx| {
             match rx.await {
                 Ok(Ok(())) => {
@@ -843,6 +844,30 @@ impl PhpStormBranchPopup {
                     }
                 }
                 Ok(Err(err)) => {
+                    let err_text = format!("{err:#}");
+                    if let Some(conflict) =
+                        crate::worktree_conflict_modal::parse_worktree_in_use_error(&err_text)
+                    {
+                        if let Some(workspace) = workspace.upgrade() {
+                            cx.update(|cx| {
+                                if let Some(main_dir) = repository
+                                    .as_ref()
+                                    .map(|r| r.read(cx).work_directory_abs_path.to_path_buf())
+                                {
+                                    crate::worktree_conflict_modal::WorktreeBranchConflictModal::open_in_active_window(
+                                        workspace,
+                                        repository.clone(),
+                                        main_dir,
+                                        conflict,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                show_error_toast(workspace, op_name, err, cx);
+                            });
+                            return;
+                        }
+                    }
                     if let Some(workspace) = workspace.upgrade() {
                         cx.update(|cx| {
                             show_error_toast(workspace, op_name, err, cx);

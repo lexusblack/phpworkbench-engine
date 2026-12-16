@@ -1712,9 +1712,34 @@ impl PickerDelegate for BranchListDelegate {
                 };
 
                 let branch = branch.clone();
-                cx.spawn(async move |_, cx| {
-                    repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
-                        .await??;
+                let workspace = self.workspace.clone();
+                let main_dir = repo.read(cx).work_directory_abs_path.to_path_buf();
+                let repo_for_modal = repo.clone();
+                cx.spawn_in(window, async move |_, cx| {
+                    let result = repo
+                        .update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
+                        .await?;
+                    if let Err(err) = result {
+                        let err_text = format!("{err:#}");
+                        if let Some(conflict) =
+                            crate::worktree_conflict_modal::parse_worktree_in_use_error(&err_text)
+                        {
+                            cx.update(|window, cx| {
+                                crate::worktree_conflict_modal::WorktreeBranchConflictModal::open(
+                                    workspace,
+                                    Some(repo_for_modal),
+                                    main_dir,
+                                    conflict,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                            return anyhow::Ok(());
+                        }
+                        return Err(err);
+                    }
 
                     anyhow::Ok(())
                 })
