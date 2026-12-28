@@ -690,6 +690,7 @@ impl EditorElement {
             .enabled
             && click_count == 1
             && !modifiers.shift
+            && !Editor::is_alt_pressed(&modifiers, cx)
         {
             let newest_anchor = editor.selections.newest_anchor();
             let snapshot = editor.snapshot(window, cx);
@@ -810,11 +811,7 @@ impl EditorElement {
             editor.select(
                 SelectPhase::Begin {
                     position,
-                    add: if modifiers.alt && !modifiers.secondary() && !modifiers.control {
-                        false
-                    } else {
-                        Editor::is_alt_pressed(&modifiers, cx)
-                    },
+                    add: Editor::is_alt_pressed(&modifiers, cx),
                     click_count,
                 },
                 window,
@@ -1002,11 +999,9 @@ impl EditorElement {
         let text_hitbox = &position_map.text_hitbox;
         let pending_nonempty_selections = editor.has_pending_nonempty_selection();
 
-        let hovered_link_modifier =
-            Editor::is_cmd_or_ctrl_pressed(&event.modifiers(), cx) || event.modifiers().alt;
+        let hovered_link_modifier = Editor::is_cmd_or_ctrl_pressed(&event.modifiers(), cx);
         let mouse_down_hovered_link_modifier = if let ClickEvent::Mouse(mouse_event) = event {
             Editor::is_cmd_or_ctrl_pressed(&mouse_event.down.modifiers, cx)
-                || mouse_event.down.modifiers.alt
         } else {
             true
         };
@@ -1038,20 +1033,6 @@ impl EditorElement {
 
             if hovered_link_modifier && mouse_down_hovered_link_modifier {
                 editor.handle_click_hovered_link(point, event.modifiers(), window, cx);
-                editor.selection_drag_state = SelectionDragState::None;
-                cx.stop_propagation();
-                return;
-            }
-
-            let is_alt_only = event.modifiers().alt
-                && !event.modifiers().secondary()
-                && !event.modifiers().control;
-            if is_alt_only {
-                let anchor = position_map
-                    .snapshot
-                    .buffer_snapshot()
-                    .anchor_before(point.next_valid.to_point(&position_map.snapshot.display_snapshot));
-                crate::hover_popover::hover_at(editor, Some(anchor), Some(mouse_position), window, cx);
                 editor.selection_drag_state = SelectionDragState::None;
                 cx.stop_propagation();
                 return;
@@ -1204,6 +1185,33 @@ impl EditorElement {
                 _ => {}
             }
         } else {
+            // PhpStorm-style Alt+Drag (or configured multi_cursor_modifier + vertical drag):
+            // clicking with Alt adds a caret, while dragging vertically across rows smoothly
+            // switches into columnar multi-line selection.
+            if Editor::is_alt_pressed(&event.modifiers, cx)
+                && !event.modifiers.shift
+                && editor.columnar_selection_state.is_none()
+            {
+                let tail_row = editor.selections.pending_anchor().map(|pending| {
+                    pending
+                        .tail()
+                        .to_display_point(&position_map.snapshot)
+                        .row()
+                });
+                if tail_row.is_some_and(|row| row != point_for_position.nearest_valid.row()) {
+                    editor.select(
+                        SelectPhase::BeginColumnar {
+                            position: point_for_position.nearest_valid,
+                            reset: false,
+                            mode: ColumnarMode::FromMouse,
+                            goal_column: point_for_position.exact_unclipped.column(),
+                        },
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
             editor.select(
                 SelectPhase::Update {
                     position: point_for_position.nearest_valid,

@@ -549,6 +549,8 @@
       "alt-shift-right": "editor::SelectLargerSyntaxNode", // Expand selection
       "alt-shift-left": "editor::SelectSmallerSyntaxNode", // Shrink selection
       "ctrl-shift-l": "editor::SelectAllMatches", // Select all occurrences of current selection
+      "ctrl-alt-shift-j": "editor::SelectAllMatches", // PhpStorm: Select All Occurrences
+      "alt-shift-g": "editor::SplitSelectionIntoLines", // PhpStorm: Add Carets to Ends of Selected Lines
       "ctrl-f2": "editor::SelectAllMatches", // Select all occurrences of current word
       "ctrl-d": ["editor::SelectNext", { "replace_newest": false }], // editor.action.addSelectionToNextFindMatch  / find_under_expand
       "ctrl-shift-down": ["editor::SelectNext", { "replace_newest": false }], // editor.action.addSelectionToNextFindMatch
