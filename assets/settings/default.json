@@ -8,7 +8,7 @@
   // - "dark": Use the theme indicated by the "dark" field
   "theme": {
     "mode": "dark",
-    "light": "PhpStorm Dark",
+    "light": "PhpStorm Islands Light",
     "dark": "PhpStorm Dark",
   },
   "icon_theme": "Zed (Default)",
@@ -38,7 +38,7 @@
     // "calt": false
   },
   // The default font size for text in the editor
-  "buffer_font_size": 15,
+  "buffer_font_size": 13,
   // The weight of the editor font in standard CSS units from 100 to 900.
   "buffer_font_weight": 400,
   // Set the buffer's line height.
@@ -68,7 +68,7 @@
   // The weight of the UI font in standard CSS units from 100 to 900.
   "ui_font_weight": 400,
   // The default font size for text in the UI
-  "ui_font_size": 16,
+  "ui_font_size": 13,
   // The font family for agent responses in the agent panel. Falls back to the UI font family if unset.
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
@@ -78,7 +78,7 @@
   // The default font size for user messages in the agent panel.
   "agent_buffer_font_size": 12,
   // The default font size for the commit editor in the git panel and commit modal.
-  "git_commit_buffer_font_size": 12,
+  "git_commit_buffer_font_size": 13,
   // The font family for Mermaid diagrams in the agent panel and markdown preview.
   // Falls back to the UI font family if unset.
   "mermaid_font_family": null,

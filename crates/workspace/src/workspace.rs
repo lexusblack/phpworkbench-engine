@@ -9330,7 +9330,8 @@ impl Workspace {
                         .and_then(|state| state.size)
                         .unwrap_or_else(|| panel.default_size(window, cx));
                     let total_size = if position == DockPosition::Left || position == DockPosition::Right {
-                        size + px(38.0)
+                        // 38px tool window stripe + 6px Islands frame gap
+                        size + px(44.0)
                     } else {
                         size
                     };
@@ -9344,7 +9345,7 @@ impl Workspace {
                 }
                 if let Some(min) = min_size {
                     let min_total = if position == DockPosition::Left || position == DockPosition::Right {
-                        min + px(38.0)
+                        min + px(44.0)
                     } else {
                         min
                     };
@@ -9354,10 +9355,12 @@ impl Workspace {
                 let size = size_state
                     .and_then(|state| state.size)
                     .unwrap_or_else(|| panel.default_size(window, cx));
-                container = container.h(size);
+                // Include 6px Islands gap above bottom dock island
+                container = container.h(size + px(6.0));
             }
         } else if position == DockPosition::Left || position == DockPosition::Right {
-            container = container.w(px(38.0)).h_full();
+            // 38px tool window stripe + 2px outer frame margin before the center island
+            container = container.w(px(40.0)).h_full();
         }
 
         Some(container)
@@ -9511,6 +9514,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        let colors = cx.theme().colors();
         div()
             .id("editor-region")
             .role(gpui::Role::Main)
@@ -9519,6 +9523,11 @@ impl Workspace {
                 this.track_focus(&self.region_focus_handles.editor)
             })
             .size_full()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(colors.editor_background)
+            .border_1()
+            .border_color(colors.border_variant.opacity(0.45))
             .child(self.center.render(
                 self.zoomed.as_ref(),
                 self.maximized_pane.as_ref(),
@@ -9611,7 +9620,9 @@ impl Workspace {
 
     fn resize_left_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
-        let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
+        // Subtract 38px left tool window stripe + 6px Islands frame gap.
+        let adjusted = (new_size - px(44.0)).max(RESIZE_HANDLE_SIZE);
+        let mut size = adjusted.min(workspace_width - RESIZE_HANDLE_SIZE);
 
         self.right_dock.read_with(cx, |right_dock, cx| {
             let right_dock_size = right_dock
@@ -9630,7 +9641,9 @@ impl Workspace {
 
     fn resize_right_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
-        let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
+        // Subtract 38px right tool window stripe + 6px Islands frame gap.
+        let adjusted = (new_size - px(44.0)).max(RESIZE_HANDLE_SIZE);
+        let mut size = adjusted.min(workspace_width - RESIZE_HANDLE_SIZE);
         self.left_dock.read_with(cx, |left_dock, cx| {
             let left_dock_size = left_dock
                 .stored_active_panel_size(window, cx)
@@ -9646,7 +9659,8 @@ impl Workspace {
     }
 
     fn resize_bottom_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
-        let size = new_size.min(self.bounds.bottom() - RESIZE_HANDLE_SIZE - self.bounds.top());
+        let adjusted = (new_size - px(6.0)).max(RESIZE_HANDLE_SIZE);
+        let size = adjusted.min(self.bounds.bottom() - RESIZE_HANDLE_SIZE - self.bounds.top());
         self.bottom_dock.update(cx, |bottom_dock, cx| {
             bottom_dock.resize_panel_sizes(Some(size), None, window, cx);
         });
@@ -10306,16 +10320,14 @@ impl Render for Workspace {
                     .child(
                         div()
                             .id("workspace")
-                            .bg(colors.background)
+                            .bg(colors.surface_background)
                             .relative()
                             .flex_1()
                             .w_full()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(colors.border)
+                            .when(!is_home_screen, |this| this.py(px(2.)))
                             .child({
                                 let this = cx.entity();
                                 canvas(
@@ -10460,12 +10472,17 @@ impl Render for Workspace {
                                                     cx,
                                                 )),
                                         )
-                                        .child(div().w_full().children(self.render_dock(
-                                            DockPosition::Bottom,
-                                            &self.bottom_dock,
-                                            window,
-                                            cx,
-                                        ))),
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px(px(6.))
+                                                .children(self.render_dock(
+                                                    DockPosition::Bottom,
+                                                    &self.bottom_dock,
+                                                    window,
+                                                    cx,
+                                                )),
+                                        ),
 
                                     BottomDockLayout::LeftAligned => div()
                                         .flex()

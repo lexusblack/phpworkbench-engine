@@ -1302,7 +1302,7 @@ impl Dock {
     fn render_stripe_button<F>(
         &self,
         id: &'static str,
-        icon: ui::IconName,
+        icon: ui::Icon,
         tooltip_text: &'static str,
         is_active: bool,
         on_click: F,
@@ -1315,34 +1315,27 @@ impl Dock {
         div()
             .id(id)
             .relative()
-            .w(px(34.0))
-            .h(px(34.0))
-            .rounded_md()
+            .w(px(30.0))
+            .h(px(30.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_active {
+                colors.border_selected
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
             .when(is_active, |this| this.bg(colors.element_selected))
             .when(!is_active, |this| {
-                this.hover(|style| style.bg(colors.element_hover))
+                this.hover(|style| style.bg(colors.ghost_element_hover))
             })
             .tooltip(Tooltip::text(tooltip_text))
             .on_click(on_click)
-            .when(is_active, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(4.0))
-                        .bottom(px(4.0))
-                        .w(px(2.0))
-                        .rounded_sm()
-                        .bg(colors.border_focused),
-                )
-            })
             .child(
-                Icon::new(icon)
-                    .size(IconSize::default())
+                icon.size(IconSize::Custom(rems(1.25)))
                     .color(if is_active {
                         Color::Default
                     } else {
@@ -1390,31 +1383,11 @@ impl Dock {
         let top_buttons = v_flex()
             .w_full()
             .items_center()
-            .gap(px(2.0))
-            // 1. Commit / Changes (matches PhpStorm New UI Left Stripe)
-            .child(self.render_stripe_button(
-                "left-stripe-commit",
-                ui::IconName::GitCommit,
-                platform_tooltip("Commit & Changes (⌘0)", "Commit & Changes (Alt+0)"),
-                is_git_active,
-                {
-                    let is_active = is_git_active;
-                    let focus = focus_handle.clone();
-                    move |_, window, cx| {
-                        window.focus(&focus, cx);
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleLeftDock), cx);
-                        } else {
-                            window.dispatch_action(Box::new(zed_actions::git_panel::ToggleFocus), cx);
-                        }
-                    }
-                },
-                cx,
-            ))
-            // 2. Project (file tree)
+            .gap(px(4.0))
+            // 1. Project (file tree — JetBrains expui project@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-project",
-                ui::IconName::Folder,
+                Icon::from_path("icons/expui/toolwindows/project@20x20.svg"),
                 platform_tooltip("Project (⌘1)", "Project (Alt+1)"),
                 is_project_active,
                 {
@@ -1431,10 +1404,30 @@ impl Dock {
                 },
                 cx,
             ))
-            // 3. Structure
+            // 2. Commit / Changes (JetBrains expui commit@20x20)
+            .child(self.render_stripe_button(
+                "left-stripe-commit",
+                Icon::from_path("icons/expui/toolwindows/commit@20x20.svg"),
+                platform_tooltip("Commit & Changes (⌘0)", "Commit & Changes (Alt+0)"),
+                is_git_active,
+                {
+                    let is_active = is_git_active;
+                    let focus = focus_handle.clone();
+                    move |_, window, cx| {
+                        window.focus(&focus, cx);
+                        if is_active {
+                            window.dispatch_action(Box::new(crate::ToggleLeftDock), cx);
+                        } else {
+                            window.dispatch_action(Box::new(zed_actions::git_panel::ToggleFocus), cx);
+                        }
+                    }
+                },
+                cx,
+            ))
+            // 3. Structure (JetBrains expui structure@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-structure",
-                ui::IconName::ListTree,
+                Icon::from_path("icons/expui/toolwindows/structure@20x20.svg"),
                 platform_tooltip("Structure (⌘7)", "Structure (Alt+7)"),
                 is_outline_active,
                 {
@@ -1451,11 +1444,11 @@ impl Dock {
                 },
                 cx,
             ))
-            // 4. Pull Requests / Services
+            // 4. Pull Requests (JetBrains expui pullRequests)
             .child(self.render_stripe_button(
                 "left-stripe-pull-requests",
-                ui::IconName::PullRequest,
-                "Pull Requests & Services",
+                Icon::from_path("icons/expui/toolwindows/pullRequests.svg"),
+                "Pull Requests",
                 false,
                 |_, window, cx| {
                     window.dispatch_action(Box::new(zed_actions::git::CreatePullRequest), cx);
@@ -1465,7 +1458,7 @@ impl Dock {
             // 5. More (···)
             .child(self.render_stripe_button(
                 "left-stripe-more",
-                ui::IconName::Ellipsis,
+                Icon::new(ui::IconName::Ellipsis),
                 "More Tool Windows",
                 false,
                 |_, window, cx| {
@@ -1477,11 +1470,11 @@ impl Dock {
         let bottom_buttons = v_flex()
             .w_full()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(4.0))
             // 1. File Transfer (matches PhpStorm tool window)
             .child(self.render_stripe_button(
                 "left-stripe-file-transfer",
-                ui::IconName::ArrowUpDown,
+                Icon::new(ui::IconName::ArrowUpDown),
                 "File Transfer",
                 is_file_transfer_active,
                 {
@@ -1496,10 +1489,10 @@ impl Dock {
                 },
                 cx,
             ))
-            // 2. Run / Debug
+            // 2. Run / Debug (JetBrains expui debug@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-debug",
-                ui::IconName::PlayFilled,
+                Icon::from_path("icons/expui/toolwindows/debug@20x20.svg"),
                 "Run / Debug Configurations",
                 false,
                 |_, window, cx| {
@@ -1507,10 +1500,10 @@ impl Dock {
                 },
                 cx,
             ))
-            // 3. Terminal
+            // 3. Terminal (JetBrains expui terminal@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-terminal",
-                ui::IconName::Terminal,
+                Icon::from_path("icons/expui/toolwindows/terminal@20x20.svg"),
                 platform_tooltip("Terminal (⌥F12)", "Terminal (Alt+F12)"),
                 is_terminal_active,
                 {
@@ -1529,10 +1522,10 @@ impl Dock {
                 },
                 cx,
             ))
-            // 4. Problems / Diagnostics
+            // 4. Problems / Diagnostics (JetBrains expui problems@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-problems",
-                ui::IconName::Warning,
+                Icon::from_path("icons/expui/toolwindows/problems@20x20.svg"),
                 platform_tooltip("Problems / Diagnostics (⌘6)", "Problems / Diagnostics (Alt+6)"),
                 false,
                 |_, window, cx| {
@@ -1542,10 +1535,10 @@ impl Dock {
                 },
                 cx,
             ))
-            // 5. Git Log / Branches (PhpStorm-style bottom 3-pane Git Log tool window)
+            // 5. Git Log / Branches (JetBrains expui vcs@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-git-log",
-                ui::IconName::GitBranch,
+                Icon::from_path("icons/expui/toolwindows/vcs@20x20.svg"),
                 platform_tooltip("Git Log & Branches (⌘9)", "Git Log & Branches (Alt+9)"),
                 is_git_log_active,
                 {
@@ -1565,7 +1558,7 @@ impl Dock {
             // 6. Settings
             .child(self.render_stripe_button(
                 "left-stripe-settings",
-                ui::IconName::Settings,
+                Icon::new(ui::IconName::Settings),
                 "Settings",
                 false,
                 |_, window, cx| {
@@ -1584,12 +1577,10 @@ impl Dock {
             .id("phpstorm-left-stripe")
             .w(px(38.0))
             .h_full()
-            .bg(colors.tab_bar_background)
-            .border_r_1()
-            .border_color(colors.border)
+            .bg(colors.surface_background)
             .justify_between()
             .items_center()
-            .py_1()
+            .py(px(4.0))
             .child(top_buttons)
             .child(bottom_buttons)
     }
@@ -1610,33 +1601,27 @@ impl Dock {
         div()
             .id(id)
             .relative()
-            .w(px(34.0))
-            .h(px(34.0))
-            .rounded_md()
+            .w(px(30.0))
+            .h(px(30.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if is_active {
+                colors.border_selected
+            } else {
+                gpui::transparent_black()
+            })
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_center()
             .when(is_active, |this| this.bg(colors.element_selected))
             .when(!is_active, |this| {
-                this.hover(|style| style.bg(colors.element_hover))
+                this.hover(|style| style.bg(colors.ghost_element_hover))
             })
             .tooltip(Tooltip::text(tooltip_text))
             .on_click(on_click)
-            .when(is_active, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .right(px(0.0))
-                        .top(px(4.0))
-                        .bottom(px(4.0))
-                        .w(px(2.0))
-                        .rounded_sm()
-                        .bg(colors.border_focused),
-                )
-            })
             .child(
-                icon.size(IconSize::default())
+                icon.size(IconSize::Custom(rems(1.25)))
                     .color(if is_active {
                         Color::Default
                     } else {
@@ -1702,8 +1687,8 @@ impl Dock {
         let top_buttons = v_flex()
             .w_full()
             .items_center()
-            .gap(px(2.0))
-            // 1. Database
+            .gap(px(4.0))
+            // 1. Database (JetBrains expui toolWindowDataView@20x20 / database_stripe)
             .child(self.render_right_stripe_button(
                 "stripe-database",
                 Icon::from_path("icons/file_icons/database_stripe.svg"),
@@ -1712,10 +1697,10 @@ impl Dock {
                 make_click_handler("databases", is_database_active),
                 cx,
             ))
-            // 2. Services / Remote Host
+            // 2. Services / Remote Host (JetBrains expui services@20x20)
             .child(self.render_right_stripe_button(
                 "stripe-remote",
-                Icon::new(ui::IconName::Server),
+                Icon::from_path("icons/expui/toolwindows/services@20x20.svg"),
                 "Services (Server / Remote Host)",
                 is_remote_active,
                 make_click_handler("remote", is_remote_active),
@@ -1735,12 +1720,10 @@ impl Dock {
             .id("phpstorm-right-stripe")
             .w(px(38.0))
             .h_full()
-            .bg(colors.tab_bar_background)
-            .border_l_1()
-            .border_color(colors.border)
+            .bg(colors.surface_background)
             .items_center()
             .justify_start()
-            .py_1()
+            .py(px(4.0))
             .child(top_buttons)
     }
 
@@ -1774,11 +1757,11 @@ impl Dock {
         h_flex()
             .id("tool-window-header")
             .w_full()
-            .h(px(28.0))
-            .px_2p5()
+            .h(px(34.0))
+            .px_3()
             .items_center()
             .justify_between()
-            .bg(colors.tab_bar_background)
+            .bg(colors.panel_background)
             .border_b_1()
             .border_color(colors.border)
             .child(
@@ -1795,13 +1778,13 @@ impl Dock {
                         this.child(
                             div()
                                 .id("tool-window-search")
-                                .size(px(20.0))
-                                .rounded_sm()
+                                .size(px(24.0))
+                                .rounded(px(6.0))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(|s| s.bg(colors.element_hover))
+                                .hover(|s| s.bg(colors.ghost_element_hover))
                                 .tooltip(Tooltip::text("Search Files (Cmd+F)"))
                                 .on_click(move |_, window: &mut Window, cx: &mut App| {
                                     window.dispatch_action(Box::new(zed_actions::project_panel::ToggleSearch), cx);
@@ -1816,13 +1799,13 @@ impl Dock {
                     .child(
                         div()
                             .id("tool-window-settings")
-                            .size(px(20.0))
-                            .rounded_sm()
+                            .size(px(24.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(colors.element_hover))
+                            .hover(|s| s.bg(colors.ghost_element_hover))
                             .tooltip(Tooltip::text("Options Menu"))
                             .child(
                                 Icon::new(ui::IconName::Settings)
@@ -1834,13 +1817,13 @@ impl Dock {
                         let ws = workspace.clone();
                         div()
                             .id("tool-window-hide")
-                            .size(px(20.0))
-                            .rounded_sm()
+                            .size(px(24.0))
+                            .rounded(px(6.0))
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(colors.element_hover))
+                            .hover(|s| s.bg(colors.ghost_element_hover))
                             .tooltip(Tooltip::text("Hide (Shift+Escape)"))
                             .on_click(move |_, window: &mut Window, cx: &mut App| {
                                 if let Some(ws) = ws.upgrade() {
@@ -1897,7 +1880,7 @@ impl Render for Dock {
                     DockPosition::Left => deferred(
                         handle
                             .absolute()
-                            .right(-RESIZE_HANDLE_SIZE / 2.)
+                            .right(px(0.))
                             .top(px(0.))
                             .h_full()
                             .w(RESIZE_HANDLE_SIZE)
@@ -1906,7 +1889,7 @@ impl Render for Dock {
                     DockPosition::Bottom => deferred(
                         handle
                             .absolute()
-                            .top(-RESIZE_HANDLE_SIZE / 2.)
+                            .top(px(0.))
                             .left(px(0.))
                             .w_full()
                             .h(RESIZE_HANDLE_SIZE)
@@ -1915,8 +1898,8 @@ impl Render for Dock {
                     DockPosition::Right => deferred(
                         handle
                             .absolute()
+                            .left(px(0.))
                             .top(px(0.))
-                            .left(-RESIZE_HANDLE_SIZE / 2.)
                             .h_full()
                             .w(RESIZE_HANDLE_SIZE)
                             .cursor_col_resize(),
@@ -1924,26 +1907,32 @@ impl Render for Dock {
                 }
             };
 
+            let colors = cx.theme().colors();
             if self.position == DockPosition::Left {
                 div()
                     .id("dock-panel")
                     .key_context(dispatch_context)
                     .track_focus(&self.focus_handle(cx))
                     .focus_follows_mouse(self.focus_follows_mouse, cx)
+                    .relative()
                     .flex()
-                    .bg(cx.theme().colors().panel_background)
-                    .border_color(cx.theme().colors().border)
+                    .bg(colors.surface_background)
                     .overflow_hidden()
                     .w_full()
                     .h_full()
                     .flex_row()
-                    .border_r_1()
+                    .pr(px(6.0))
                     .child(self.render_left_tool_window_stripe(window, cx))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .bg(colors.panel_background)
+                            .border_1()
+                            .border_color(colors.border_variant.opacity(0.45))
                             .child(self.render_tool_window_header(entry, window, cx))
                             .child(
                                 div()
@@ -1967,14 +1956,14 @@ impl Render for Dock {
                     .key_context(dispatch_context)
                     .track_focus(&self.focus_handle(cx))
                     .focus_follows_mouse(self.focus_follows_mouse, cx)
+                    .relative()
                     .flex()
-                    .bg(cx.theme().colors().panel_background)
-                    .border_color(cx.theme().colors().border)
+                    .bg(colors.surface_background)
                     .overflow_hidden()
                     .w_full()
                     .h_full()
                     .flex_row()
-                    .border_l_1()
+                    .pl(px(6.0))
                     .when(self.resizable(cx), |this| {
                         this.child(create_resize_handle())
                     })
@@ -1983,6 +1972,11 @@ impl Render for Dock {
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .bg(colors.panel_background)
+                            .border_1()
+                            .border_color(colors.border_variant.opacity(0.45))
                             .child(self.render_tool_window_header(entry, window, cx))
                             .child(
                                 div()
@@ -2004,27 +1998,24 @@ impl Render for Dock {
                     .key_context(dispatch_context)
                     .track_focus(&self.focus_handle(cx))
                     .focus_follows_mouse(self.focus_follows_mouse, cx)
+                    .relative()
                     .flex()
-                    .bg(cx.theme().colors().panel_background)
-                    .border_color(cx.theme().colors().border)
+                    .bg(colors.surface_background)
                     .overflow_hidden()
-                    .map(|this| match self.position().axis() {
-                        // Width and height are always set on the workspace wrapper in
-                        // render_dock, so fill whatever space the wrapper provides.
-                        Axis::Horizontal => this.w_full().h_full().flex_row(),
-                        Axis::Vertical => this.h_full().w_full().flex_col(),
-                    })
-                    .map(|this| match self.position() {
-                        DockPosition::Left => this.border_r_1(),
-                        DockPosition::Right => this.border_l_1(),
-                        DockPosition::Bottom => this.border_t_1(),
-                    })
+                    .h_full()
+                    .w_full()
+                    .flex_col()
+                    .pt(px(6.0))
                     .child(
                         div()
-                            .map(|this| match self.position().axis() {
-                                Axis::Horizontal => this.w_full().h_full(),
-                                Axis::Vertical => this.h_full().w_full(),
-                            })
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .rounded(px(10.0))
+                            .overflow_hidden()
+                            .bg(colors.panel_background)
+                            .border_1()
+                            .border_color(colors.border_variant.opacity(0.45))
                             .child(
                                 entry
                                     .panel
@@ -2038,17 +2029,18 @@ impl Render for Dock {
             }
         } else {
             let dispatch_context = KeyContext::new_with_defaults();
+            let colors = cx.theme().colors();
             if self.position == DockPosition::Left {
                 div()
                     .id("dock-panel")
                     .key_context(dispatch_context)
                     .track_focus(&self.focus_handle(cx))
                     .flex()
-                    .w(px(38.0))
+                    .w(px(40.0))
                     .h_full()
                     .flex_row()
-                    .border_r_1()
-                    .border_color(cx.theme().colors().border)
+                    .pr(px(2.0))
+                    .bg(colors.surface_background)
                     .child(self.render_left_tool_window_stripe(window, cx))
             } else if self.position == DockPosition::Right {
                 div()
@@ -2056,11 +2048,11 @@ impl Render for Dock {
                     .key_context(dispatch_context)
                     .track_focus(&self.focus_handle(cx))
                     .flex()
-                    .w(px(38.0))
+                    .w(px(40.0))
                     .h_full()
                     .flex_row()
-                    .border_l_1()
-                    .border_color(cx.theme().colors().border)
+                    .pl(px(2.0))
+                    .bg(colors.surface_background)
                     .child(self.render_right_tool_window_stripe(window, cx))
             } else {
                 div()

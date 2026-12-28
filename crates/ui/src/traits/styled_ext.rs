@@ -4,16 +4,24 @@ use crate::ElevationIndex;
 use crate::prelude::*;
 
 fn elevated<E: Styled>(this: E, cx: &App, index: ElevationIndex) -> E {
+    let radius = match index {
+        ElevationIndex::ModalSurface => px(10.),
+        _ => px(8.),
+    };
     this.bg(cx.theme().colors().elevated_surface_background)
-        .rounded_xl()
+        .rounded(radius)
         .border_1()
         .border_color(cx.theme().colors().border_variant)
         .shadow(index.shadow(cx))
 }
 
 fn elevated_borderless<E: Styled>(this: E, cx: &mut App, index: ElevationIndex) -> E {
+    let radius = match index {
+        ElevationIndex::ModalSurface => px(10.),
+        _ => px(8.),
+    };
     this.bg(cx.theme().colors().elevated_surface_background)
-        .rounded_xl()
+        .rounded(radius)
         .shadow(index.shadow(cx))
 }
 

@@ -3709,6 +3709,9 @@ impl Pane {
                 let is_scrollable = max_scroll > px(2.0);
                 let has_active_unpinned_tab = self.active_item_index >= self.pinned_tab_count;
                 h_flex()
+                    .h_full()
+                    .items_center()
+                    .gap(px(2.))
                     .children(pinned_tabs)
                     .when(is_scrollable && is_scrolled, |this| {
                         this.when(has_active_unpinned_tab, |this| this.border_r_2())
@@ -3769,6 +3772,9 @@ impl Pane {
     ) -> impl IntoElement {
         h_flex()
             .id("unpinned tabs")
+            .h_full()
+            .items_center()
+            .gap(px(2.))
             .overflow_x_scroll()
             .w_full()
             .track_scroll(&self.tab_bar_scroll_handle)

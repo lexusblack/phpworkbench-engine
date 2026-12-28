@@ -155,9 +155,11 @@ impl Render for StatusBar {
                 }),
             )
             .w_full()
+            .min_h(px(28.))
             .justify_between()
             .gap(DynamicSpacing::Base08.rems(cx))
-            .p(DynamicSpacing::Base04.rems(cx))
+            .px(px(8.))
+            .py(px(3.))
             .bg(cx.theme().colors().status_bar_background)
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,

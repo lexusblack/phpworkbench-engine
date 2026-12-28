@@ -76,12 +76,12 @@ impl Tab {
         self
     }
 
-    pub fn content_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx) - px(1.)
+    pub fn content_height(_cx: &App) -> Pixels {
+        px(28.)
     }
 
-    pub fn container_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx)
+    pub fn container_height(_cx: &App) -> Pixels {
+        px(38.)
     }
 }
 
@@ -109,18 +109,17 @@ impl ParentElement for Tab {
 impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = match self.selected {
+        let colors = cx.theme().colors();
+        let (text_color, tab_bg, tab_border) = match self.selected {
             false => (
-                cx.theme().colors().text_muted,
-                cx.theme().colors().tab_inactive_background,
-                cx.theme().colors().ghost_element_hover,
-                cx.theme().colors().ghost_element_active,
+                colors.text_muted,
+                colors.tab_inactive_background,
+                gpui::transparent_black(),
             ),
             true => (
-                cx.theme().colors().text,
-                cx.theme().colors().tab_active_background,
-                cx.theme().colors().element_hover,
-                cx.theme().colors().element_active,
+                colors.text,
+                colors.tab_active_background,
+                colors.border_selected,
             ),
         };
 
@@ -141,39 +140,25 @@ impl RenderOnce for Tab {
             }
         };
 
+        // OpenIDEA / JetBrains Islands pill tab: 28px tall, 6px radius, quiet at rest,
+        // soft blue-tinted pill when selected without boxy vertical dividers.
+        let _ = self.position;
         self.div
             .relative()
-            .h(Tab::container_height(cx))
+            .h(Tab::content_height(cx))
+            .rounded(px(6.))
             .bg(tab_bg)
-            .border_color(cx.theme().colors().border)
+            .border_1()
+            .border_color(tab_border)
             .when(!self.selected, |this| {
-                this.hover(|s| s.bg(cx.theme().colors().element_hover.opacity(0.35)))
-            })
-            .map(|this| match self.position {
-                TabPosition::First => {
-                    if self.selected {
-                        this.pl_px().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().pr_px().border_b_1()
-                    }
-                }
-                TabPosition::Last => {
-                    if self.selected {
-                        this.border_l_1().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().border_b_1().border_r_1()
-                    }
-                }
-                TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
-                TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
-                TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
+                this.hover(|s| s.bg(colors.ghost_element_hover))
             })
             .cursor_pointer()
             .child(
                 h_flex()
                     .group("")
                     .relative()
-                    .h(Tab::content_height(cx))
+                    .h_full()
                     .px(px(10.))
                     .gap(px(6.))
                     .text_color(text_color)
@@ -181,17 +166,6 @@ impl RenderOnce for Tab {
                     .children(self.children)
                     .child(end_slot),
             )
-            .when(self.selected, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(2.))
-                        .bg(cx.theme().colors().border_focused),
-                )
-            })
     }
 }
 
