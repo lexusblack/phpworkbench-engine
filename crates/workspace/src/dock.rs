@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
+    ContextMenu, CountBadge, Divider, DividerColor, IconButton, PopoverMenu, Tooltip, prelude::*,
     right_click_menu,
 };
 use util::ResultExt as _;
@@ -29,6 +29,250 @@ const fn platform_tooltip(macos: &'static str, other: &'static str) -> &'static 
         macos
     } else {
         other
+    }
+}
+
+/// Parses a Git remote URL (SSH or HTTPS) into a browser Pull/Merge Requests URL.
+fn git_remote_pull_requests_url(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (host, path) = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+    {
+        let rest = rest.split('@').next_back().unwrap_or(rest);
+        let (host_port, path) = rest.split_once('/')?;
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        (host, path)
+    } else if let Some((left, path)) = trimmed.split_once(':') {
+        let host = left.split('@').next_back().unwrap_or(left);
+        (host, path)
+    } else {
+        return None;
+    };
+
+    let clean_path = path.trim_start_matches('/').trim_end_matches(".git");
+    if host.is_empty() || clean_path.is_empty() {
+        return None;
+    }
+
+    if host.eq_ignore_ascii_case("github.com") {
+        Some(format!("https://github.com/{clean_path}/pulls"))
+    } else if host.eq_ignore_ascii_case("bitbucket.org") {
+        Some(format!("https://bitbucket.org/{clean_path}/pull-requests/"))
+    } else {
+        // GitLab.com and self-hosted GitLab instances (e.g. git.newsystems.pl)
+        Some(format!("https://{host}/{clean_path}/-/merge_requests"))
+    }
+}
+
+fn read_git_origin_url(worktree_root: &std::path::Path) -> Option<String> {
+    let git_entry = worktree_root.join(".git");
+    let git_dir = if git_entry.is_file() {
+        let content = std::fs::read_to_string(&git_entry).ok()?;
+        let rel = content.trim().strip_prefix("gitdir:")?.trim();
+        let path = std::path::PathBuf::from(rel);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            worktree_root.join(path)
+        };
+        // Linked worktrees point to .git/worktrees/<name>; config lives in commondir
+        let commondir_file = resolved.join("commondir");
+        if let Ok(common) = std::fs::read_to_string(&commondir_file) {
+            let common_rel = common.trim();
+            let common_path = std::path::PathBuf::from(common_rel);
+            if common_path.is_absolute() {
+                common_path
+            } else {
+                resolved.join(common_path)
+            }
+        } else {
+            resolved
+        }
+    } else {
+        git_entry
+    };
+
+    let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let mut in_origin = false;
+    let mut fallback_url: Option<String> = None;
+    let mut in_any_remote = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
+            in_any_remote = trimmed.starts_with("[remote \"");
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("url") {
+            if let Some((_, val)) = rest.split_once('=') {
+                let url = val.trim().to_string();
+                if !url.is_empty() {
+                    if in_origin {
+                        return Some(url);
+                    }
+                    if in_any_remote && fallback_url.is_none() {
+                        fallback_url = Some(url);
+                    }
+                }
+            }
+        }
+    }
+    fallback_url
+}
+
+fn toggle_workspace_dock_panel(
+    workspace: &WeakEntity<Workspace>,
+    position: DockPosition,
+    persistent_name: &'static str,
+    fallback_action: Option<&'static str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(ws) = workspace.upgrade() else {
+        return;
+    };
+    let mut handled = false;
+    ws.update(cx, |ws, cx| {
+        let dock_entity = match position {
+            DockPosition::Left => ws.left_dock().clone(),
+            DockPosition::Right => ws.right_dock().clone(),
+            DockPosition::Bottom => ws.bottom_dock().clone(),
+        };
+        let panel_ix = {
+            let dock = dock_entity.read(cx);
+            dock.panel_index_for_persistent_name(persistent_name, cx)
+                .or_else(|| {
+                    dock.panel_entries
+                        .iter()
+                        .position(|e| e.panel.panel_key() == persistent_name)
+                })
+        };
+        let is_currently_active = {
+            let dock = dock_entity.read(cx);
+            dock.is_open() && panel_ix.is_some() && dock.active_panel_index() == panel_ix
+        };
+
+        if let Some(ix) = panel_ix {
+            handled = true;
+            if is_currently_active {
+                ws.toggle_dock(position, window, cx);
+            } else {
+                dock_entity.update(cx, |dock, cx| {
+                    dock.activate_panel(ix, window, cx);
+                    dock.set_open(true, window, cx);
+                    if let Some(active_panel) = dock.active_panel() {
+                        let focus_handle = active_panel.activation_focus_handle(cx);
+                        window.focus(&focus_handle, cx);
+                    }
+                });
+                ws.dismiss_zoomed_items_to_reveal(Some(position), window, cx);
+                cx.notify();
+                ws.serialize_workspace(window, cx);
+            }
+        }
+    });
+
+    if !handled {
+        if let Some(action_name) = fallback_action {
+            dispatch_action_on_workspace(workspace, action_name, window, cx);
+        }
+    }
+}
+
+fn open_right_php_subview(
+    workspace: &WeakEntity<Workspace>,
+    subview: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(ws) = workspace.upgrade() else {
+        return;
+    };
+    ws.update(cx, |ws, cx| {
+        let right_dock = ws.right_dock().clone();
+        let php_panel_ix = right_dock
+            .read(cx)
+            .panel_index_for_persistent_name("PHP", cx);
+        let is_active = {
+            let dock = right_dock.read(cx);
+            dock.is_open()
+                && dock.active_panel_index() == php_panel_ix
+                && php_panel_ix
+                    .and_then(|ix| dock.panel_entries.get(ix))
+                    .and_then(|entry| entry.panel.active_subview(cx))
+                    .as_deref()
+                    == Some(subview)
+        };
+        if is_active {
+            ws.toggle_dock(DockPosition::Right, window, cx);
+        } else {
+            right_dock.update(cx, |dock, cx| {
+                if let Some(ix) = php_panel_ix {
+                    dock.activate_panel(ix, window, cx);
+                }
+                if let Some(entry) = php_panel_ix.and_then(|ix| dock.panel_entries.get(ix)) {
+                    entry.panel.activate_subview(subview, window, cx);
+                }
+                dock.set_open(true, window, cx);
+                if let Some(active_panel) = dock.active_panel() {
+                    let focus_handle = active_panel.activation_focus_handle(cx);
+                    window.focus(&focus_handle, cx);
+                }
+            });
+            ws.dismiss_zoomed_items_to_reveal(Some(DockPosition::Right), window, cx);
+            cx.notify();
+            ws.serialize_workspace(window, cx);
+        }
+    });
+}
+
+fn dispatch_action_on_workspace(
+    workspace: &WeakEntity<Workspace>,
+    action_name: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(ws) = workspace.upgrade() {
+        let pane_focus = ws.read(cx).active_pane().read(cx).focus_handle(cx);
+        window.focus(&pane_focus, cx);
+    }
+    if let Ok(action) = cx.build_action(action_name, None) {
+        window.dispatch_action(action, cx);
+    }
+}
+
+fn open_pull_requests_for_workspace(workspace: &WeakEntity<Workspace>, cx: &mut App) {
+    let url = workspace.upgrade().and_then(|ws| {
+        let project = ws.read(cx).project().read(cx);
+        for wt in project.visible_worktrees(cx) {
+            let root = wt.read(cx).abs_path();
+            if let Some(remote) = read_git_origin_url(&root) {
+                if let Some(pr_url) = git_remote_pull_requests_url(&remote) {
+                    return Some(pr_url);
+                }
+            }
+        }
+        None
+    });
+
+    if let Some(url) = url {
+        cx.open_url(&url);
+    } else if let Some(ws) = workspace.upgrade() {
+        ws.update(cx, |ws, cx| {
+            ws.show_toast(
+                crate::Toast::new(
+                    crate::notifications::NotificationId::unique::<Dock>(),
+                    "No Git remote configured for Pull / Merge Requests",
+                ),
+                cx,
+            );
+        });
     }
 }
 
@@ -1350,6 +1594,7 @@ impl Dock {
         cx: &App,
     ) -> impl IntoElement {
         let colors = cx.theme().colors();
+        let workspace = self.workspace.clone();
 
         let git_panel_ix = self.panel_index_for_persistent_name("GitPanel", cx);
         let is_git_active = self.is_open && self.active_panel_index == git_panel_ix;
@@ -1360,25 +1605,188 @@ impl Dock {
         let outline_panel_ix = self.panel_index_for_persistent_name("OutlinePanel", cx);
         let is_outline_active = self.is_open && self.active_panel_index == outline_panel_ix;
 
-        let is_file_transfer_active = self.workspace.upgrade().map_or(false, |ws| {
-            let ws = ws.read(cx);
-            ws.bottom_dock().read(cx).is_open()
-                && ws.bottom_dock().read(cx).visible_panel().is_some_and(|p| p.panel_key() == "FileTransferPanel")
-        });
+        let bottom_panel_active = |key: &str| {
+            self.workspace.upgrade().is_some_and(|ws| {
+                let bottom = ws.read(cx).bottom_dock().read(cx);
+                bottom.is_open()
+                    && bottom.visible_panel().is_some_and(|p| {
+                        p.panel_key() == key || p.persistent_name() == key
+                    })
+            })
+        };
 
-        let is_terminal_active = self.workspace.upgrade().map_or(false, |ws| {
-            let ws = ws.read(cx);
-            ws.bottom_dock().read(cx).is_open()
-                && ws.bottom_dock().read(cx).visible_panel().is_some_and(|p| p.panel_key() == "TerminalPanel")
-        });
+        let is_services_active = bottom_panel_active("Services");
+        let is_file_transfer_active = bottom_panel_active("FileTransferPanel");
+        let is_debug_active = bottom_panel_active("DebugPanel");
+        let is_terminal_active = bottom_panel_active("TerminalPanel");
+        let is_git_log_active = bottom_panel_active("GitLogPanel");
 
-        let is_git_log_active = self.workspace.upgrade().map_or(false, |ws| {
-            let ws = ws.read(cx);
-            ws.bottom_dock().read(cx).is_open()
-                && ws.bottom_dock().read(cx).visible_panel().is_some_and(|p| p.panel_key() == "GitLogPanel")
-        });
+        let more_menu_ws = workspace.clone();
+        let more_button = PopoverMenu::new("left-stripe-more-menu")
+            .anchor(Anchor::TopLeft)
+            .attach(Anchor::TopRight)
+            .trigger_with_tooltip(
+                IconButton::new("left-stripe-more", ui::IconName::Ellipsis)
+                    .icon_size(IconSize::Custom(rems(1.25)))
+                    .icon_color(Color::Muted),
+                Tooltip::text("More Tool Windows"),
+            )
+            .menu(move |window, cx| {
+                let ws = more_menu_ws.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    let ws_project = ws.clone();
+                    let ws_commit = ws.clone();
+                    let ws_structure = ws.clone();
+                    let ws_bookmarks = ws.clone();
+                    let ws_services = ws.clone();
+                    let ws_terminal = ws.clone();
+                    let ws_git_log = ws.clone();
+                    let ws_problems = ws.clone();
+                    let ws_debug = ws.clone();
+                    let ws_transfer = ws.clone();
+                    let ws_db = ws.clone();
+                    let ws_remote = ws.clone();
+                    let ws_http = ws.clone();
+                    let ws_pr = ws.clone();
+                    let ws_search = ws.clone();
+                    let ws_settings = ws.clone();
 
-        let focus_handle = self.focus_handle(cx);
+                    menu.entry("Project (⌘1)", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_project,
+                            DockPosition::Left,
+                            "ProjectPanel",
+                            Some("project_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Commit & Changes (⌘0)", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_commit,
+                            DockPosition::Left,
+                            "GitPanel",
+                            Some("git_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Structure (⌘7)", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_structure,
+                            DockPosition::Left,
+                            "OutlinePanel",
+                            Some("outline_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Bookmarks", None, move |window, cx| {
+                        dispatch_action_on_workspace(
+                            &ws_bookmarks,
+                            "editor::ViewBookmarks",
+                            window,
+                            cx,
+                        );
+                    })
+                    .separator()
+                    .entry("Services (⌘8)", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_services,
+                            DockPosition::Bottom,
+                            "Services",
+                            Some("services_panel::ToggleServicesPanel"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Terminal (⌥F12)", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_terminal,
+                            DockPosition::Bottom,
+                            "TerminalPanel",
+                            Some("terminal_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Git Log & Branches (⌘9)", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_git_log,
+                            DockPosition::Bottom,
+                            "GitLogPanel",
+                            Some("git_log_panel::ToggleGitLogPanel"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Problems / Diagnostics (⌘6)", None, move |window, cx| {
+                        dispatch_action_on_workspace(
+                            &ws_problems,
+                            "diagnostics::Deploy",
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("Run / Debug", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_debug,
+                            DockPosition::Bottom,
+                            "DebugPanel",
+                            Some("debug_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .entry("File Transfer", None, move |window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws_transfer,
+                            DockPosition::Bottom,
+                            "FileTransferPanel",
+                            Some("php_panel::OpenFileTransferLog"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .separator()
+                    .entry("Database", None, move |window, cx| {
+                        open_right_php_subview(&ws_db, "databases", window, cx);
+                    })
+                    .entry("Remote Host", None, move |window, cx| {
+                        open_right_php_subview(&ws_remote, "remote", window, cx);
+                    })
+                    .entry("HTTP Client", None, move |window, cx| {
+                        open_right_php_subview(&ws_http, "http", window, cx);
+                    })
+                    .separator()
+                    .entry("Pull / Merge Requests (Browser)", None, move |_, cx| {
+                        open_pull_requests_for_workspace(&ws_pr, cx);
+                    })
+                    .entry("Find in Files…", None, move |window, cx| {
+                        if let Some(ws) = ws_search.upgrade() {
+                            let pane_focus = ws.read(cx).active_pane().read(cx).focus_handle(cx);
+                            window.focus(&pane_focus, cx);
+                        }
+                        window.dispatch_action(
+                            Box::new(crate::DeploySearch::default()),
+                            cx,
+                        );
+                    })
+                    .entry("Settings…", None, move |window, cx| {
+                        if let Some(ws) = ws_settings.upgrade() {
+                            let pane_focus = ws.read(cx).active_pane().read(cx).focus_handle(cx);
+                            window.focus(&pane_focus, cx);
+                        }
+                        window.dispatch_action(
+                            Box::new(zed_actions::OpenSettingsPage {
+                                page: "Settings".into(),
+                                target: None,
+                            }),
+                            cx,
+                        );
+                    })
+                }))
+            });
 
         let top_buttons = v_flex()
             .w_full()
@@ -1391,15 +1799,16 @@ impl Dock {
                 platform_tooltip("Project (⌘1)", "Project (Alt+1)"),
                 is_project_active,
                 {
-                    let is_active = is_project_active;
-                    let focus = focus_handle.clone();
+                    let ws = workspace.clone();
                     move |_, window, cx| {
-                        window.focus(&focus, cx);
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleLeftDock), cx);
-                        } else {
-                            window.dispatch_action(Box::new(zed_actions::project_panel::ToggleFocus), cx);
-                        }
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Left,
+                            "ProjectPanel",
+                            Some("project_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
                     }
                 },
                 cx,
@@ -1411,164 +1820,225 @@ impl Dock {
                 platform_tooltip("Commit & Changes (⌘0)", "Commit & Changes (Alt+0)"),
                 is_git_active,
                 {
-                    let is_active = is_git_active;
-                    let focus = focus_handle.clone();
+                    let ws = workspace.clone();
                     move |_, window, cx| {
-                        window.focus(&focus, cx);
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleLeftDock), cx);
-                        } else {
-                            window.dispatch_action(Box::new(zed_actions::git_panel::ToggleFocus), cx);
-                        }
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Left,
+                            "GitPanel",
+                            Some("git_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
                     }
                 },
                 cx,
             ))
-            // 3. Structure (JetBrains expui structure@20x20)
+            // 3. Structure (OutlinePanel — JetBrains expui structure@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-structure",
                 Icon::from_path("icons/expui/toolwindows/structure@20x20.svg"),
                 platform_tooltip("Structure (⌘7)", "Structure (Alt+7)"),
                 is_outline_active,
                 {
-                    let is_active = is_outline_active;
-                    let focus = focus_handle.clone();
+                    let ws = workspace.clone();
                     move |_, window, cx| {
-                        window.focus(&focus, cx);
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleLeftDock), cx);
-                        } else {
-                            window.dispatch_action(Box::new(zed_actions::outline::ToggleOutline), cx);
-                        }
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Left,
+                            "OutlinePanel",
+                            Some("outline_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
                     }
                 },
                 cx,
             ))
-            // 4. Pull Requests (JetBrains expui pullRequests)
+            // 4. Bookmarks (JetBrains expui bookmarks@20x20)
             .child(self.render_stripe_button(
-                "left-stripe-pull-requests",
-                Icon::from_path("icons/expui/toolwindows/pullRequests.svg"),
-                "Pull Requests",
+                "left-stripe-bookmarks",
+                Icon::from_path("icons/expui/toolwindows/bookmarks@20x20.svg"),
+                "Bookmarks",
                 false,
-                |_, window, cx| {
-                    window.dispatch_action(Box::new(zed_actions::git::CreatePullRequest), cx);
+                {
+                    let ws = workspace.clone();
+                    move |_, window, cx| {
+                        dispatch_action_on_workspace(&ws, "editor::ViewBookmarks", window, cx);
+                    }
                 },
                 cx,
             ))
-            // 5. More (···)
+            // 5. Pull / Merge Requests (JetBrains expui pullRequests — opens GitHub PRs / GitLab MRs)
             .child(self.render_stripe_button(
-                "left-stripe-more",
-                Icon::new(ui::IconName::Ellipsis),
-                "More Tool Windows",
+                "left-stripe-pull-requests",
+                Icon::from_path("icons/expui/toolwindows/pullRequests.svg"),
+                "Pull / Merge Requests",
                 false,
-                |_, window, cx| {
-                    window.dispatch_action(Box::new(zed_actions::command_palette::Toggle), cx);
+                {
+                    let ws = workspace.clone();
+                    move |_, _window, cx| {
+                        open_pull_requests_for_workspace(&ws, cx);
+                    }
                 },
                 cx,
-            ));
+            ))
+            // 6. More Tool Windows (··· popover menu)
+            .child(
+                div()
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(more_button),
+            );
 
         let bottom_buttons = v_flex()
             .w_full()
             .items_center()
             .gap(px(4.0))
-            // 1. File Transfer (matches PhpStorm tool window)
+            // 1. Services (Docker / Compose / Run configs — JetBrains expui services@20x20)
+            .child(self.render_stripe_button(
+                "left-stripe-services",
+                Icon::from_path("icons/expui/toolwindows/services@20x20.svg"),
+                platform_tooltip("Services (⌘8)", "Services (Alt+8)"),
+                is_services_active,
+                {
+                    let ws = workspace.clone();
+                    move |_, window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Bottom,
+                            "Services",
+                            Some("services_panel::ToggleServicesPanel"),
+                            window,
+                            cx,
+                        );
+                    }
+                },
+                cx,
+            ))
+            // 2. File Transfer (matches PhpStorm tool window)
             .child(self.render_stripe_button(
                 "left-stripe-file-transfer",
                 Icon::new(ui::IconName::ArrowUpDown),
                 "File Transfer",
                 is_file_transfer_active,
                 {
-                    let is_active = is_file_transfer_active;
+                    let ws = workspace.clone();
                     move |_, window, cx| {
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
-                        } else {
-                            window.dispatch_action(Box::new(zed_actions::php_panel::OpenFileTransferLog), cx);
-                        }
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Bottom,
+                            "FileTransferPanel",
+                            Some("php_panel::OpenFileTransferLog"),
+                            window,
+                            cx,
+                        );
                     }
                 },
                 cx,
             ))
-            // 2. Run / Debug (JetBrains expui debug@20x20)
+            // 3. Run / Debug (JetBrains expui debug@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-debug",
                 Icon::from_path("icons/expui/toolwindows/debug@20x20.svg"),
                 "Run / Debug Configurations",
-                false,
-                |_, window, cx| {
-                    window.dispatch_action(Box::new(zed_actions::debug_panel::ToggleFocus), cx);
+                is_debug_active,
+                {
+                    let ws = workspace.clone();
+                    move |_, window, cx| {
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Bottom,
+                            "DebugPanel",
+                            Some("debug_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
+                    }
                 },
                 cx,
             ))
-            // 3. Terminal (JetBrains expui terminal@20x20)
+            // 4. Terminal (JetBrains expui terminal@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-terminal",
                 Icon::from_path("icons/expui/toolwindows/terminal@20x20.svg"),
                 platform_tooltip("Terminal (⌥F12)", "Terminal (Alt+F12)"),
                 is_terminal_active,
                 {
-                    let is_active = is_terminal_active;
+                    let ws = workspace.clone();
                     move |_, window, cx| {
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
-                        } else if let Ok(action) =
-                            cx.build_action("terminal_panel::ToggleFocus", None)
-                        {
-                            window.dispatch_action(action, cx);
-                        } else {
-                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
-                        }
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Bottom,
+                            "TerminalPanel",
+                            Some("terminal_panel::ToggleFocus"),
+                            window,
+                            cx,
+                        );
                     }
                 },
                 cx,
             ))
-            // 4. Problems / Diagnostics (JetBrains expui problems@20x20)
+            // 5. Problems / Diagnostics (JetBrains expui problems@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-problems",
                 Icon::from_path("icons/expui/toolwindows/problems@20x20.svg"),
                 platform_tooltip("Problems / Diagnostics (⌘6)", "Problems / Diagnostics (Alt+6)"),
                 false,
-                |_, window, cx| {
-                    if let Ok(action) = cx.build_action("diagnostics::Deploy", None) {
-                        window.dispatch_action(action, cx);
+                {
+                    let ws = workspace.clone();
+                    move |_, window, cx| {
+                        dispatch_action_on_workspace(&ws, "diagnostics::Deploy", window, cx);
                     }
                 },
                 cx,
             ))
-            // 5. Git Log / Branches (JetBrains expui vcs@20x20)
+            // 6. Git Log / Branches (JetBrains expui vcs@20x20)
             .child(self.render_stripe_button(
                 "left-stripe-git-log",
                 Icon::from_path("icons/expui/toolwindows/vcs@20x20.svg"),
                 platform_tooltip("Git Log & Branches (⌘9)", "Git Log & Branches (Alt+9)"),
                 is_git_log_active,
                 {
-                    let is_active = is_git_log_active;
+                    let ws = workspace.clone();
                     move |_, window, cx| {
-                        if is_active {
-                            window.dispatch_action(Box::new(crate::ToggleBottomDock), cx);
-                        } else if let Ok(action) =
-                            cx.build_action("git_log_panel::ToggleGitLogPanel", None)
-                        {
-                            window.dispatch_action(action, cx);
-                        }
+                        toggle_workspace_dock_panel(
+                            &ws,
+                            DockPosition::Bottom,
+                            "GitLogPanel",
+                            Some("git_log_panel::ToggleGitLogPanel"),
+                            window,
+                            cx,
+                        );
                     }
                 },
                 cx,
             ))
-            // 6. Settings
+            // 7. Settings
             .child(self.render_stripe_button(
                 "left-stripe-settings",
                 Icon::new(ui::IconName::Settings),
                 "Settings",
                 false,
-                |_, window, cx| {
-                    window.dispatch_action(
-                        Box::new(zed_actions::OpenSettingsPage {
-                            page: "Settings".into(),
-                            target: None,
-                        }),
-                        cx,
-                    );
+                {
+                    let ws = workspace.clone();
+                    move |_, window, cx| {
+                        if let Some(ws) = ws.upgrade() {
+                            let pane_focus = ws.read(cx).active_pane().read(cx).focus_handle(cx);
+                            window.focus(&pane_focus, cx);
+                        }
+                        window.dispatch_action(
+                            Box::new(zed_actions::OpenSettingsPage {
+                                page: "Settings".into(),
+                                target: None,
+                            }),
+                            cx,
+                        );
+                    }
                 },
                 cx,
             ));
@@ -1796,23 +2266,60 @@ impl Dock {
                                 ),
                         )
                     })
-                    .child(
-                        div()
-                            .id("tool-window-settings")
-                            .size(px(24.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(colors.ghost_element_hover))
-                            .tooltip(Tooltip::text("Options Menu"))
-                            .child(
-                                Icon::new(ui::IconName::Settings)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            ),
-                    )
+                    .child({
+                        let ws = workspace.clone();
+                        PopoverMenu::new("tool-window-options-menu")
+                            .anchor(Anchor::TopRight)
+                            .attach(Anchor::BottomRight)
+                            .trigger_with_tooltip(
+                                IconButton::new("tool-window-settings", ui::IconName::Settings)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted),
+                                Tooltip::text("Options Menu"),
+                            )
+                            .menu(move |window, cx| {
+                                let ws_hide = ws.clone();
+                                let ws_reset = ws.clone();
+                                let ws_settings = ws.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    menu.entry("Hide Tool Window", None, move |window, cx| {
+                                        if let Some(ws) = ws_hide.upgrade() {
+                                            ws.update(cx, |ws, cx| {
+                                                ws.toggle_dock(position, window, cx);
+                                                ws.focus_active_editor(window, cx);
+                                            });
+                                        }
+                                    })
+                                    .entry("Reset Panel Width", None, move |window, cx| {
+                                        if let Some(ws) = ws_reset.upgrade() {
+                                            let dock = match position {
+                                                DockPosition::Left => ws.read(cx).left_dock().clone(),
+                                                DockPosition::Right => ws.read(cx).right_dock().clone(),
+                                                DockPosition::Bottom => ws.read(cx).bottom_dock().clone(),
+                                            };
+                                            dock.update(cx, |dock, cx| {
+                                                dock.reset_panel_sizes(window, cx);
+                                            });
+                                        }
+                                    })
+                                    .separator()
+                                    .entry("Settings…", None, move |window, cx| {
+                                        if let Some(ws) = ws_settings.upgrade() {
+                                            let pane_focus =
+                                                ws.read(cx).active_pane().read(cx).focus_handle(cx);
+                                            window.focus(&pane_focus, cx);
+                                        }
+                                        window.dispatch_action(
+                                            Box::new(zed_actions::OpenSettingsPage {
+                                                page: "Settings".into(),
+                                                target: None,
+                                            }),
+                                            cx,
+                                        );
+                                    })
+                                }))
+                            })
+                    })
                     .child({
                         let ws = workspace.clone();
                         div()
@@ -2445,5 +2952,29 @@ pub mod test {
         fn focus_handle(&self, _cx: &App) -> FocusHandle {
             self.focus_handle.clone()
         }
+    }
+
+    #[test]
+    fn test_git_remote_pull_requests_url() {
+        assert_eq!(
+            git_remote_pull_requests_url("git@github.com:lexusblack/phpworkbench.git").as_deref(),
+            Some("https://github.com/lexusblack/phpworkbench/pulls")
+        );
+        assert_eq!(
+            git_remote_pull_requests_url("https://github.com/lexusblack/phpworkbench.git").as_deref(),
+            Some("https://github.com/lexusblack/phpworkbench/pulls")
+        );
+        assert_eq!(
+            git_remote_pull_requests_url("git.newsystems.pl:lexusblack/newsystems.git").as_deref(),
+            Some("https://git.newsystems.pl/lexusblack/newsystems/-/merge_requests")
+        );
+        assert_eq!(
+            git_remote_pull_requests_url("git@gitlab.com:group/sub/repo.git").as_deref(),
+            Some("https://gitlab.com/group/sub/repo/-/merge_requests")
+        );
+        assert_eq!(
+            git_remote_pull_requests_url("git@bitbucket.org:team/app.git").as_deref(),
+            Some("https://bitbucket.org/team/app/pull-requests/")
+        );
     }
 }
