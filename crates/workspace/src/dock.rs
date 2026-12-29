@@ -1590,6 +1590,7 @@ impl Dock {
 
     pub fn render_left_tool_window_stripe(
         &self,
+        bottom_dock: &Entity<Dock>,
         _window: &mut Window,
         cx: &App,
     ) -> impl IntoElement + use<> {
@@ -1605,14 +1606,15 @@ impl Dock {
         let outline_panel_ix = self.panel_index_for_persistent_name("OutlinePanel", cx);
         let is_outline_active = self.is_open && self.active_panel_index == outline_panel_ix;
 
+        // IMPORTANT: Read `bottom_dock` directly instead of `self.workspace.upgrade().read(cx)`,
+        // because this method is invoked inside `Workspace::render` while `Workspace` is already
+        // mutably leased by GPUI.
+        let bottom_ref = bottom_dock.read(cx);
         let bottom_panel_active = |key: &str| {
-            self.workspace.upgrade().is_some_and(|ws| {
-                let bottom = ws.read(cx).bottom_dock().read(cx);
-                bottom.is_open()
-                    && bottom.visible_panel().is_some_and(|p| {
-                        p.panel_key() == key || p.persistent_name() == key
-                    })
-            })
+            bottom_ref.is_open()
+                && bottom_ref.visible_panel().is_some_and(|p| {
+                    p.panel_key() == key || p.persistent_name() == key
+                })
         };
 
         let is_services_active = bottom_panel_active("Services");

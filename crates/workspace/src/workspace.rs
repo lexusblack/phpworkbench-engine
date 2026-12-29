@@ -10422,7 +10422,7 @@ impl Render for Workspace {
                                 let left_stripe = self
                                     .left_dock
                                     .read(cx)
-                                    .render_left_tool_window_stripe(window, cx);
+                                    .render_left_tool_window_stripe(&self.bottom_dock, window, cx);
                                 let right_stripe = self
                                     .right_dock
                                     .read(cx)
