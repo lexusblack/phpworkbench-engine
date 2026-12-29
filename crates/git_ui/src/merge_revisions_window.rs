@@ -2087,6 +2087,11 @@ impl Render for MergeRevisionsWindow {
                                     .into_any_element()
                             };
 
+                            let left_gutter_h = (change.left_lines.len() as f32) * 20.0;
+                            let center_gutter_h = 22.0 + (change.result_lines.len() as f32) * 20.0;
+                            let right_gutter_h = (change.right_lines.len() as f32) * 20.0;
+                            let gutter_bg_base = cx.theme().colors().editor_gutter_background;
+
                             rows_container = rows_container.child(
                                 h_flex()
                                     .id(ElementId::Name(format!("merge-change-row-{id}").into()))
@@ -2105,17 +2110,25 @@ impl Render for MergeRevisionsWindow {
                                             cx,
                                         )),
                                     )
-                                    // Left action gutter (» / ×)
+                                    // Left action gutter (» / ×) with smooth JetBrains Bezier connector ribbon
                                     .child(
                                         v_flex()
+                                            .relative()
                                             .w(px(46.))
                                             .flex_none()
                                             .items_center()
                                             .pt_1()
                                             .gap_1()
-                                            .bg(band_bg)
+                                            .bg(gutter_bg_base)
                                             .border_x_1()
                                             .border_color(border_col)
+                                            .overflow_hidden()
+                                            .child(render_merge_bezier_connector(
+                                                left_gutter_h,
+                                                center_gutter_h,
+                                                band_bg,
+                                                border_col,
+                                            ))
                                             .when(show_left_accept, |this| {
                                                 this.child(
                                                     Button::new(format!("accept-left-{id}"), "»")
@@ -2150,17 +2163,25 @@ impl Render for MergeRevisionsWindow {
                                     )
                                     // Center Result column
                                     .child(div().flex_1().min_w_0().child(center_cell))
-                                    // Right action gutter (« / ×)
+                                    // Right action gutter (« / ×) with smooth JetBrains Bezier connector ribbon
                                     .child(
                                         v_flex()
+                                            .relative()
                                             .w(px(46.))
                                             .flex_none()
                                             .items_center()
                                             .pt_1()
                                             .gap_1()
-                                            .bg(band_bg)
+                                            .bg(gutter_bg_base)
                                             .border_x_1()
                                             .border_color(border_col)
+                                            .overflow_hidden()
+                                            .child(render_merge_bezier_connector(
+                                                center_gutter_h,
+                                                right_gutter_h,
+                                                band_bg,
+                                                border_col,
+                                            ))
                                             .when(show_right_accept, |this| {
                                                 this.child(
                                                     Button::new(format!("accept-right-{id}"), "«")
@@ -2347,6 +2368,61 @@ impl Render for MergeRevisionsWindow {
                     ),
             )
     }
+}
+
+/// Paints a smooth JetBrains-style cubic Bezier connector ribbon across a 3-way merge gutter,
+/// smoothly bridging the left side's height to the right side's height behind the action buttons.
+fn render_merge_bezier_connector(
+    left_height: f32,
+    right_height: f32,
+    fill_color: gpui::Hsla,
+    stroke_color: gpui::Hsla,
+) -> gpui::AnyElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            if w <= px(0.) || h <= px(0.) {
+                return;
+            }
+            let x0 = bounds.origin.x;
+            let x1 = x0 + w;
+            let y_top = bounds.origin.y;
+            let ly1 = y_top + px(left_height.max(1.5)).min(h);
+            let ry1 = y_top + px(right_height.max(1.5)).min(h);
+            let cx_a = x0 + w * 0.45;
+            let cx_b = x0 + w * 0.55;
+
+            let mut fill = gpui::PathBuilder::fill();
+            fill.move_to(gpui::point(x0, y_top));
+            fill.line_to(gpui::point(x1, y_top));
+            fill.line_to(gpui::point(x1, ry1));
+            fill.cubic_bezier_to(
+                gpui::point(x0, ly1),
+                gpui::point(cx_b, ry1),
+                gpui::point(cx_a, ly1),
+            );
+            fill.close();
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, fill_color);
+            }
+
+            let mut bot_stroke = gpui::PathBuilder::stroke(px(1.));
+            bot_stroke.move_to(gpui::point(x0, ly1));
+            bot_stroke.cubic_bezier_to(
+                gpui::point(x1, ry1),
+                gpui::point(cx_a, ly1),
+                gpui::point(cx_b, ry1),
+            );
+            if let Ok(path) = bot_stroke.build() {
+                window.paint_path(path, stroke_color);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 #[cfg(test)]

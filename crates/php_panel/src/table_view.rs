@@ -2382,10 +2382,21 @@ pub(crate) fn sql_quote_ident_for(driver: Option<&str>, name: &str) -> String {
         let d = d.to_ascii_lowercase();
         d.contains("mysql") || d.contains("mariadb")
     });
-    if is_mysql {
-        format!("`{}`", name.replace('`', "``"))
+    let quote_one = |seg: &str| {
+        if is_mysql {
+            format!("`{}`", seg.replace('`', "``"))
+        } else {
+            format!("\"{}\"", seg.replace('"', "\"\""))
+        }
+    };
+    if name.contains('.') {
+        name.split('.')
+            .filter(|s| !s.is_empty())
+            .map(quote_one)
+            .collect::<Vec<_>>()
+            .join(".")
     } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
+        quote_one(name)
     }
 }
 

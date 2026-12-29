@@ -16,10 +16,25 @@ use crate::{DatabaseColumn, PhpPanel, databases_config_path, resolve_helper_tool
 
 pub(crate) fn sql_quote_ident(driver: &str, name: &str) -> String {
     let trimmed = name.trim();
-    if driver.eq_ignore_ascii_case("mysql") || driver.eq_ignore_ascii_case("mariadb") {
-        format!("`{}`", trimmed.replace('`', "``"))
+    let is_mysql =
+        driver.eq_ignore_ascii_case("mysql") || driver.eq_ignore_ascii_case("mariadb");
+    let quote_one = |seg: &str| {
+        if is_mysql {
+            format!("`{}`", seg.replace('`', "``"))
+        } else {
+            format!("\"{}\"", seg.replace('"', "\"\""))
+        }
+    };
+    if trimmed.contains('.') {
+        trimmed
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(quote_one)
+            .collect::<Vec<_>>()
+            .join(".")
     } else {
-        format!("\"{}\"", trimmed.replace('"', "\"\""))
+        quote_one(trimmed)
     }
 }
 

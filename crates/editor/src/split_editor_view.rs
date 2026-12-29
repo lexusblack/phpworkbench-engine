@@ -1,16 +1,17 @@
 use std::cmp;
 
+use buffer_diff::DiffHunkStatusKind;
 use collections::{HashMap, HashSet};
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, Context, DragMoveEvent, Element,
     Entity, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Length,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement, Window, div,
-    linear_color_stop, linear_gradient, point, px, size,
+    ParentElement, PathBuilder, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement,
+    Window, div, linear_color_stop, linear_gradient, point, px, size,
 };
-use multi_buffer::{Anchor, ExcerptBoundaryInfo};
+use multi_buffer::{Anchor, ExcerptBoundaryInfo, MultiBufferPoint, MultiBufferRow};
 use smallvec::smallvec;
-use text::BufferId;
-use theme::ActiveTheme;
+use text::{Bias, BufferId};
+use theme::{ActiveTheme, Appearance};
 use ui::{h_flex, prelude::*, v_flex};
 
 use gpui::ContentMask;
@@ -24,7 +25,7 @@ use crate::{
     split::SplittableEditor,
 };
 
-const RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const DIFF_CONNECTOR_WIDTH: f32 = 28.0;
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -105,9 +106,13 @@ impl SplitEditorView {
     }
 }
 
-fn render_resize_handle(
+fn render_connector_and_resize_handle(
     state: &Entity<SplitEditorState>,
+    lhs_editor: Entity<Editor>,
+    rhs_editor: Entity<Editor>,
+    style: EditorStyle,
     separator_color: Hsla,
+    gutter_bg: Hsla,
     _window: &mut Window,
     _cx: &mut App,
 ) -> AnyElement {
@@ -118,15 +123,18 @@ fn render_resize_handle(
         .relative()
         .h_full()
         .flex_shrink_0()
-        .w(px(1.))
-        .bg(separator_color)
+        .w(px(DIFF_CONNECTOR_WIDTH))
+        .bg(gutter_bg)
+        .border_l_1()
+        .border_r_1()
+        .border_color(separator_color.opacity(0.65))
+        .overflow_hidden()
+        .child(SplitDiffConnectorsElement::new(lhs_editor, rhs_editor, style))
         .child(
             div()
                 .id("split-resize-handle")
                 .absolute()
-                .left(px(-RESIZE_HANDLE_WIDTH / 2.0))
-                .w(px(RESIZE_HANDLE_WIDTH))
-                .h_full()
+                .inset_0()
                 .cursor_col_resize()
                 .block_mouse_except_scroll()
                 .on_click(move |event, _, cx| {
@@ -163,9 +171,20 @@ impl RenderOnce for SplitEditorView {
         let left_ratio = self.split_state.read(cx).left_ratio();
         let right_ratio = self.split_state.read(cx).right_ratio();
 
-        let separator_color = cx.theme().colors().border_variant;
+        let colors = cx.theme().colors();
+        let separator_color = colors.border_variant;
+        let gutter_bg = colors.editor_gutter_background;
 
-        let resize_handle = render_resize_handle(&self.split_state, separator_color, window, cx);
+        let resize_handle = render_connector_and_resize_handle(
+            &self.split_state,
+            lhs_editor.clone(),
+            rhs_editor.clone(),
+            self.style.clone(),
+            separator_color,
+            gutter_bg,
+            window,
+            cx,
+        );
 
         let state_for_drag = self.split_state.downgrade();
         let state_for_drop = self.split_state.downgrade();
@@ -188,9 +207,11 @@ impl RenderOnce for SplitEditorView {
                     .with_dynamic_prepaint_order(move |_window, cx| {
                         let lhs_needs = lhs_editor_for_order.read(cx).has_autoscroll_request();
                         let rhs_needs = rhs_editor_for_order.read(cx).has_autoscroll_request();
+                        // Always prepaint both editors before the center Bezier connector strip (index 1)
+                        // so any autoscroll has settled before connector curves are computed.
                         match (lhs_needs, rhs_needs) {
-                            (false, true) => smallvec![2, 1, 0],
-                            _ => smallvec![0, 1, 2],
+                            (false, true) => smallvec![2, 0, 1],
+                            _ => smallvec![0, 2, 1],
                         }
                     })
                     .id("split-editor-view")
@@ -691,5 +712,389 @@ impl SplitBufferHeadersElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             header.prepaint_as_root(origin, available_size, window, cx);
         });
+    }
+}
+
+/// One smooth cubic Bezier ribbon connecting a diff hunk between the Left and Right
+/// panes of [`SplitEditorView`] (JetBrains / PhpStorm / OpenIDEA Islands style).
+#[derive(Clone, Copy, Debug)]
+struct DiffConnectorRibbon {
+    lhs_y0: Pixels,
+    lhs_y1: Pixels,
+    rhs_y0: Pixels,
+    rhs_y1: Pixels,
+    fill: Hsla,
+    stroke: Hsla,
+}
+
+fn diff_connector_colors(kind: DiffHunkStatusKind, appearance: Appearance) -> (Hsla, Hsla) {
+    match (appearance, kind) {
+        // OpenIDEA / JetBrains Islands Dark tokens (--diff-modified / --diff-inserted / --diff-deleted)
+        (Appearance::Dark, DiffHunkStatusKind::Modified) => (
+            gpui::rgb(0x385570).opacity(0.62).into(),
+            gpui::rgb(0x43698d).opacity(0.95).into(),
+        ),
+        (Appearance::Dark, DiffHunkStatusKind::Added) => (
+            gpui::rgb(0x294436).opacity(0.72).into(),
+            gpui::rgb(0x447152).opacity(0.95).into(),
+        ),
+        (Appearance::Dark, DiffHunkStatusKind::Deleted) => (
+            gpui::rgb(0x484a4a).opacity(0.72).into(),
+            gpui::rgb(0x656e76).opacity(0.95).into(),
+        ),
+        // OpenIDEA / JetBrains Islands Light tokens
+        (Appearance::Light, DiffHunkStatusKind::Modified) => (
+            gpui::rgb(0xc2d8f2).opacity(0.78).into(),
+            gpui::rgb(0x88adf7).opacity(0.95).into(),
+        ),
+        (Appearance::Light, DiffHunkStatusKind::Added) => (
+            gpui::rgb(0xbee6be).opacity(0.78).into(),
+            gpui::rgb(0x7fc784).opacity(0.95).into(),
+        ),
+        (Appearance::Light, DiffHunkStatusKind::Deleted) => (
+            gpui::rgb(0xd6d6d6).opacity(0.78).into(),
+            gpui::rgb(0x9fa2a8).opacity(0.95).into(),
+        ),
+    }
+}
+
+fn paint_bezier_diff_ribbon(
+    bounds: Bounds<Pixels>,
+    ribbon: DiffConnectorRibbon,
+    window: &mut Window,
+) {
+    let x0 = bounds.origin.x;
+    let x1 = bounds.origin.x + bounds.size.width;
+    let w = bounds.size.width;
+    if w <= px(0.) {
+        return;
+    }
+
+    // Horizontal tangent control points give the signature smooth JetBrains S-curve.
+    let cx_a = x0 + w * 0.45;
+    let cx_b = x0 + w * 0.55;
+
+    let mut fill = PathBuilder::fill();
+    fill.move_to(point(x0, ribbon.lhs_y0));
+    fill.cubic_bezier_to(
+        point(x1, ribbon.rhs_y0),
+        point(cx_a, ribbon.lhs_y0),
+        point(cx_b, ribbon.rhs_y0),
+    );
+    fill.line_to(point(x1, ribbon.rhs_y1));
+    fill.cubic_bezier_to(
+        point(x0, ribbon.lhs_y1),
+        point(cx_b, ribbon.rhs_y1),
+        point(cx_a, ribbon.lhs_y1),
+    );
+    fill.close();
+    if let Ok(path) = fill.build() {
+        window.paint_path(path, ribbon.fill);
+    }
+
+    // Crisp 1px top & bottom curve edge strokes for clean anti-aliased separation.
+    let mut top_stroke = PathBuilder::stroke(px(1.));
+    top_stroke.move_to(point(x0, ribbon.lhs_y0));
+    top_stroke.cubic_bezier_to(
+        point(x1, ribbon.rhs_y0),
+        point(cx_a, ribbon.lhs_y0),
+        point(cx_b, ribbon.rhs_y0),
+    );
+    if let Ok(path) = top_stroke.build() {
+        window.paint_path(path, ribbon.stroke);
+    }
+
+    let mut bot_stroke = PathBuilder::stroke(px(1.));
+    bot_stroke.move_to(point(x0, ribbon.lhs_y1));
+    bot_stroke.cubic_bezier_to(
+        point(x1, ribbon.rhs_y1),
+        point(cx_a, ribbon.lhs_y1),
+        point(cx_b, ribbon.rhs_y1),
+    );
+    if let Ok(path) = bot_stroke.build() {
+        window.paint_path(path, ribbon.stroke);
+    }
+}
+
+struct SplitDiffConnectorsElement {
+    lhs_editor: Entity<Editor>,
+    rhs_editor: Entity<Editor>,
+    style: EditorStyle,
+}
+
+impl SplitDiffConnectorsElement {
+    fn new(lhs_editor: Entity<Editor>, rhs_editor: Entity<Editor>, style: EditorStyle) -> Self {
+        Self {
+            lhs_editor,
+            rhs_editor,
+            style,
+        }
+    }
+
+    fn rem_size(&self) -> Option<Pixels> {
+        match self.style.text.font_size {
+            AbsoluteLength::Pixels(pixels) => {
+                let default_font_size_scale = 14. / ui::BASE_REM_SIZE_IN_PX;
+                let default_font_size_delta = 1. - default_font_size_scale;
+                Some(pixels * (1. + default_font_size_delta))
+            }
+            AbsoluteLength::Rems(rems) => Some(rems.to_pixels(ui::BASE_REM_SIZE_IN_PX.into())),
+        }
+    }
+
+    fn hunk_display_y_bounds(
+        snapshot: &EditorSnapshot,
+        row_range: &std::ops::Range<MultiBufferRow>,
+        origin_y: Pixels,
+        scroll_y: f64,
+        line_height: Pixels,
+    ) -> Option<(Pixels, Pixels)> {
+        let buf = snapshot.buffer_snapshot();
+        let line_h = f64::from(line_height);
+        if !row_range.is_empty() {
+            let top_row = snapshot
+                .point_to_display_point(MultiBufferPoint::new(row_range.start.0, 0), Bias::Left)
+                .row()
+                .0 as f64;
+            let last_buf_row = row_range.end.0.saturating_sub(1);
+            let last_len = buf.line_len(MultiBufferRow(last_buf_row));
+            let bot_row = (snapshot
+                .point_to_display_point(
+                    MultiBufferPoint::new(last_buf_row, last_len),
+                    Bias::Right,
+                )
+                .row()
+                .0
+                + 1) as f64;
+            let y0 = origin_y + Pixels::from((top_row - scroll_y) * line_h);
+            let y1 = origin_y + Pixels::from((bot_row - scroll_y) * line_h);
+            Some((y0, y1))
+        } else {
+            // Empty range (pure insertion on LHS or pure deletion on RHS): anchor at the exact
+            // seam directly underneath the preceding line so the ribbon fans smoothly from a point.
+            let seam_row = if row_range.start.0 > 0 {
+                let prev_row = row_range.start.0 - 1;
+                let prev_len = buf.line_len(MultiBufferRow(prev_row));
+                (snapshot
+                    .point_to_display_point(
+                        MultiBufferPoint::new(prev_row, prev_len),
+                        Bias::Right,
+                    )
+                    .row()
+                    .0
+                    + 1) as f64
+            } else {
+                snapshot
+                    .point_to_display_point(MultiBufferPoint::new(0, 0), Bias::Left)
+                    .row()
+                    .0 as f64
+            };
+            let y = origin_y + Pixels::from((seam_row - scroll_y) * line_h);
+            Some((y - px(0.5), y + px(0.5)))
+        }
+    }
+}
+
+struct SplitDiffConnectorsPrepaintState {
+    clip_bounds: Bounds<Pixels>,
+    ribbons: Vec<DiffConnectorRibbon>,
+}
+
+impl IntoElement for SplitDiffConnectorsElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SplitDiffConnectorsElement {
+    type RequestLayoutState = ();
+    type PrepaintState = SplitDiffConnectorsPrepaintState;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        Some("split-diff-connectors".into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.position = gpui::Position::Absolute;
+        style.inset.top = DefiniteLength::Fraction(0.0).into();
+        style.inset.left = DefiniteLength::Fraction(0.0).into();
+        style.size.width = Length::Definite(DefiniteLength::Fraction(1.0));
+        style.size.height = Length::Definite(DefiniteLength::Fraction(1.0));
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return SplitDiffConnectorsPrepaintState {
+                clip_bounds: bounds,
+                ribbons: Vec::new(),
+            };
+        }
+
+        let horizontal_scrollbar_height =
+            (self.lhs_editor.read(cx).last_horizontal_scrollbar_visible()
+                || self.rhs_editor.read(cx).last_horizontal_scrollbar_visible())
+            .then_some(self.style.scrollbar_width)
+            .unwrap_or(Pixels::ZERO);
+
+        let clip_bounds = Bounds::new(
+            bounds.origin,
+            size(
+                bounds.size.width,
+                (bounds.size.height - horizontal_scrollbar_height).max(Pixels::ZERO),
+            ),
+        );
+
+        let rem_size = self.rem_size();
+        let text_style = TextStyleRefinement {
+            font_size: Some(self.style.text.font_size),
+            line_height: Some(self.style.text.line_height),
+            ..Default::default()
+        };
+
+        let line_height = window.with_rem_size(rem_size, |window| {
+            window.with_text_style(Some(text_style), |window| window.line_height())
+        });
+        if line_height <= px(0.) {
+            return SplitDiffConnectorsPrepaintState {
+                clip_bounds,
+                ribbons: Vec::new(),
+            };
+        }
+
+        let lhs_snapshot = self
+            .lhs_editor
+            .update(cx, |editor, cx| editor.snapshot(window, cx));
+        let rhs_snapshot = self
+            .rhs_editor
+            .update(cx, |editor, cx| editor.snapshot(window, cx));
+
+        let lhs_scroll_y = lhs_snapshot.scroll_position().y;
+        let rhs_scroll_y = rhs_snapshot.scroll_position().y;
+        let appearance = cx.theme().appearance();
+        let top_clip = clip_bounds.origin.y - px(4.);
+        let bot_clip = clip_bounds.origin.y + clip_bounds.size.height + px(4.);
+
+        let mut ribbons = Vec::new();
+        let lhs_buf = lhs_snapshot.buffer_snapshot();
+        let rhs_buf = rhs_snapshot.buffer_snapshot();
+
+        for (lhs_hunk, rhs_hunk) in lhs_buf.diff_hunks().zip(rhs_buf.diff_hunks()) {
+            let lhs_empty = lhs_hunk.row_range.is_empty();
+            let rhs_empty = rhs_hunk.row_range.is_empty();
+            if lhs_empty && rhs_empty {
+                continue;
+            }
+
+            let Some((lhs_y0, lhs_y1)) = Self::hunk_display_y_bounds(
+                &lhs_snapshot,
+                &lhs_hunk.row_range,
+                clip_bounds.origin.y,
+                lhs_scroll_y,
+                line_height,
+            ) else {
+                continue;
+            };
+            let Some((rhs_y0, rhs_y1)) = Self::hunk_display_y_bounds(
+                &rhs_snapshot,
+                &rhs_hunk.row_range,
+                clip_bounds.origin.y,
+                rhs_scroll_y,
+                line_height,
+            ) else {
+                continue;
+            };
+
+            let min_y = lhs_y0.min(rhs_y0);
+            let max_y = lhs_y1.max(rhs_y1);
+            if max_y < top_clip || min_y > bot_clip {
+                continue;
+            }
+
+            let kind = match (lhs_empty, rhs_empty) {
+                (true, false) => DiffHunkStatusKind::Added,
+                (false, true) => DiffHunkStatusKind::Deleted,
+                _ => DiffHunkStatusKind::Modified,
+            };
+            let (fill, stroke) = diff_connector_colors(kind, appearance);
+            ribbons.push(DiffConnectorRibbon {
+                lhs_y0,
+                lhs_y1,
+                rhs_y0,
+                rhs_y1,
+                fill,
+                stroke,
+            });
+        }
+
+        SplitDiffConnectorsPrepaintState {
+            clip_bounds,
+            ribbons,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if prepaint.ribbons.is_empty() {
+            return;
+        }
+        let clip_bounds = prepaint.clip_bounds;
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: clip_bounds,
+            }),
+            |window| {
+                for ribbon in &prepaint.ribbons {
+                    paint_bezier_diff_ribbon(clip_bounds, *ribbon, window);
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod split_connector_tests {
+    use super::*;
+
+    #[test]
+    fn test_diff_connector_colors_differ_by_kind_and_appearance() {
+        let (mod_dark, _) = diff_connector_colors(DiffHunkStatusKind::Modified, Appearance::Dark);
+        let (add_dark, _) = diff_connector_colors(DiffHunkStatusKind::Added, Appearance::Dark);
+        let (del_dark, _) = diff_connector_colors(DiffHunkStatusKind::Deleted, Appearance::Dark);
+        assert_ne!(mod_dark, add_dark);
+        assert_ne!(add_dark, del_dark);
+
+        let (mod_light, _) = diff_connector_colors(DiffHunkStatusKind::Modified, Appearance::Light);
+        assert_ne!(mod_dark, mod_light);
     }
 }

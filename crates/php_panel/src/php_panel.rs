@@ -19001,15 +19001,27 @@ impl PhpPanel {
     }
 
     fn refresh_databases(&mut self, cx: &mut Context<Self>) {
+        let previously_expanded: Vec<(String, bool, PathBuf)> = self
+            .databases
+            .iter()
+            .filter(|d| self.db_expanded_conns.contains(&d.name))
+            .map(|d| (d.name.clone(), d.driver.as_deref() == Some("sqlite"), d.root.clone()))
+            .collect();
         self.database_status.clear();
         self.database_views_status.clear();
         self.db_names_status.clear();
-        self.db_expanded_conns.clear();
-        self.db_expanded_schemas.clear();
         self.db_collapsed_tables.clear();
         self.db_expanded_views.clear();
         self.db_expanded_names.clear();
         self.db_menu_open = false;
+        for (name, is_sqlite, root) in previously_expanded {
+            self.load_database_schema(name.clone(), root.clone(), cx);
+            if !is_sqlite {
+                self.load_database_names(name.clone(), root.clone(), cx);
+            } else {
+                self.load_database_views(name, root, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -19966,11 +19978,24 @@ impl PhpPanel {
             return;
         }
         self.db_expanded_conns.insert(name.to_string());
+        let is_sqlite = self
+            .databases
+            .iter()
+            .find(|d| d.name == name)
+            .is_some_and(|d| d.driver.as_deref() == Some("sqlite"));
         if !matches!(
             self.database_status.get(name),
             Some(DatabaseStatus::Loaded(_))
         ) {
-            self.load_database_schema(name.to_string(), root, cx);
+            self.load_database_schema(name.to_string(), root.clone(), cx);
+        }
+        if !is_sqlite
+            && !matches!(
+                self.db_names_status.get(name),
+                Some(DbListStatus::Loading) | Some(DbListStatus::Loaded(_))
+            )
+        {
+            self.load_database_names(name.to_string(), root, cx);
         }
         cx.notify();
     }
@@ -19990,6 +20015,14 @@ impl PhpPanel {
                 Some(DatabaseStatus::Loaded(_))
             ) {
                 self.load_database_schema(name.clone(), root.clone(), cx);
+            }
+            if !is_sqlite
+                && !matches!(
+                    self.db_names_status.get(&name),
+                    Some(DbListStatus::Loading) | Some(DbListStatus::Loaded(_))
+                )
+            {
+                self.load_database_names(name.clone(), root.clone(), cx);
             }
             if is_sqlite
                 && !matches!(
@@ -21935,11 +21968,57 @@ impl Render for PhpPanel {
             } else {
                 format!("{}@{}", database.name, host_display)
             };
-            let schema_badge = match self.db_names_status.get(&database.name) {
-                Some(DbListStatus::Loaded(names)) if !names.is_empty() => {
-                    format!("1 of {}", names.len())
+            let has_explicit_db = database
+                .database
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let is_multi_db_server = !is_sqlite && !has_explicit_db;
+
+            // Collect all accessible schemas/databases when connected to a server without a fixed database.
+            let mut discovered_schemas: Vec<String> = Vec::new();
+            if is_multi_db_server {
+                let mut seen = std::collections::BTreeSet::new();
+                if let Some(DbListStatus::Loaded(names)) = self.db_names_status.get(&database.name)
+                {
+                    for db_name in names {
+                        if !db_name.is_empty() {
+                            seen.insert(db_name.clone());
+                        }
+                    }
                 }
-                _ => "1 of 2".to_string(),
+                if let Some(DatabaseStatus::Loaded(tables)) =
+                    self.database_status.get(&database.name)
+                {
+                    for tbl in tables {
+                        if let Some((schema_part, _)) = tbl.name.split_once('.') {
+                            if !schema_part.is_empty() {
+                                seen.insert(schema_part.to_string());
+                            }
+                        }
+                    }
+                }
+                discovered_schemas = seen.into_iter().collect();
+            }
+
+            let schema_badge = if is_multi_db_server {
+                if !discovered_schemas.is_empty() {
+                    format!("{} of {}", discovered_schemas.len(), discovered_schemas.len())
+                } else if matches!(
+                    self.db_names_status.get(&database.name),
+                    Some(DbListStatus::Loading)
+                ) {
+                    "…".to_string()
+                } else {
+                    "all".to_string()
+                }
+            } else {
+                match self.db_names_status.get(&database.name) {
+                    Some(DbListStatus::Loaded(names)) if !names.is_empty() => {
+                        format!("1 of {}", names.len())
+                    }
+                    _ => "1 of 1".to_string(),
+                }
             };
 
             let mut connection_row = h_flex()
@@ -22005,6 +22084,370 @@ impl Render for PhpPanel {
             database_rows.push(connection_row.into_any_element());
 
             if expanded {
+                if is_multi_db_server {
+                    // Multi-database server connection (no fixed database configured):
+                    // show every accessible database/schema on the server and its tables!
+                    let names_loading = matches!(
+                        self.db_names_status.get(&database.name),
+                        Some(DbListStatus::Loading)
+                    );
+                    let schema_loading = matches!(
+                        self.database_status.get(&database.name),
+                        Some(DatabaseStatus::Loading)
+                    );
+
+                    if discovered_schemas.is_empty() {
+                        if names_loading || schema_loading {
+                            database_rows.push(
+                                h_flex()
+                                    .id(format!("database-multi-loading-{index}"))
+                                    .pl_4()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .child(
+                                        Label::new("loading databases…")
+                                            .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                            .color(Color::Muted),
+                                    )
+                                    .into_any_element(),
+                            );
+                        } else if let Some(DbListStatus::Failed(err)) =
+                            self.db_names_status.get(&database.name)
+                        {
+                            database_rows.push(
+                                h_flex()
+                                    .id(format!("database-multi-error-{index}"))
+                                    .pl_4()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .child(
+                                        Label::new(err.clone())
+                                            .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                            .color(Color::Error)
+                                            .truncate(),
+                                    )
+                                    .into_any_element(),
+                            );
+                        } else {
+                            database_rows.push(
+                                h_flex()
+                                    .id(format!("database-multi-empty-{index}"))
+                                    .pl_4()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .child(
+                                        Label::new("no databases found")
+                                            .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                            .color(Color::Muted),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    } else {
+                        for (schema_idx, schema_name) in discovered_schemas.iter().enumerate() {
+                            let schema_expand_key = format!("{}::{}", database.name, schema_name);
+                            let schema_open =
+                                self.db_expanded_schemas.contains(&schema_expand_key);
+                            let schema_menu_conn = database.name.clone();
+                            let schema_menu_name = schema_name.clone();
+                            let toggle_key = schema_expand_key.clone();
+                            let toggle_conn = database.name.clone();
+                            let toggle_root = database.root.clone();
+
+                            let schema_prefix = format!("{schema_name}.");
+                            let schema_tables: Vec<(String, String)> = match self
+                                .database_status
+                                .get(&database.name)
+                            {
+                                Some(DatabaseStatus::Loaded(tables)) => tables
+                                    .iter()
+                                    .filter_map(|t| {
+                                        t.name
+                                            .strip_prefix(&schema_prefix)
+                                            .map(|short| (short.to_string(), t.name.clone()))
+                                    })
+                                    .collect(),
+                                _ => Vec::new(),
+                            };
+
+                            let schema_row = h_flex()
+                                .id(format!("database-multi-schema-{index}-{schema_idx}"))
+                                .w_full()
+                                .flex_none()
+                                .h(px(24.))
+                                .pl_4()
+                                .pr_2()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|this| this.bg(cx.theme().colors().element_hover))
+                                .child(
+                                    div().flex_none().child(
+                                        Icon::new(if schema_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(IconSize::Medium)
+                                        .color(Color::Muted),
+                                    ),
+                                )
+                                .child(
+                                    Icon::from_path("icons/file_icons/db_schema_cubes.svg")
+                                        .size(IconSize::Medium)
+                                        .color(Color::Accent),
+                                )
+                                .child(
+                                    Label::new(schema_name.clone())
+                                        .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                        .color(Color::Default)
+                                        .truncate(),
+                                )
+                                .child(
+                                    Label::new(schema_tables.len().to_string())
+                                        .size(LabelSize::Custom(Rems(0.72)))
+                                        .color(Color::Muted),
+                                )
+                                .child(div().flex_1().min_w_0())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                    if !this.db_expanded_schemas.remove(&toggle_key) {
+                                        this.db_expanded_schemas.insert(toggle_key.clone());
+                                        if !matches!(
+                                            this.database_status.get(&toggle_conn),
+                                            Some(DatabaseStatus::Loaded(_))
+                                                | Some(DatabaseStatus::Loading)
+                                        ) {
+                                            this.load_database_schema(
+                                                toggle_conn.clone(),
+                                                toggle_root.clone(),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(
+                                        move |this, event: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.deploy_schema_context_menu(
+                                                schema_menu_conn.clone(),
+                                                schema_menu_name.clone(),
+                                                event.position,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
+                                );
+
+                            database_rows.push(schema_row.into_any_element());
+
+                            if schema_open {
+                                if schema_loading && schema_tables.is_empty() {
+                                    database_rows.push(
+                                        h_flex()
+                                            .id(format!(
+                                                "database-multi-schema-loading-{index}-{schema_idx}"
+                                            ))
+                                            .pl(px(32.))
+                                            .h(px(24.))
+                                            .items_center()
+                                            .child(
+                                                Label::new("loading tables…")
+                                                    .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                                    .color(Color::Muted),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                } else {
+                                    let tables_folder_key =
+                                        format!("{}-{}-tables", database.name, schema_name);
+                                    let tables_open =
+                                        !self.db_collapsed_tables.contains(&tables_folder_key);
+                                    let table_count = schema_tables.len();
+                                    let folder_key_clone = tables_folder_key.clone();
+
+                                    let tables_folder_row = h_flex()
+                                        .id(format!(
+                                            "database-multi-tables-folder-{index}-{schema_idx}"
+                                        ))
+                                        .w_full()
+                                        .flex_none()
+                                        .h(px(24.))
+                                        .pl(px(32.))
+                                        .pr_2()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|this| this.bg(cx.theme().colors().element_hover))
+                                        .child(
+                                            div().flex_none().child(
+                                                Icon::new(if tables_open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(IconSize::Medium)
+                                                .color(Color::Muted),
+                                            ),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::Folder)
+                                                .size(IconSize::Medium)
+                                                .color(Color::Accent),
+                                        )
+                                        .child(
+                                            Label::new("tables")
+                                                .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                                .color(Color::Default)
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            Label::new(table_count.to_string())
+                                                .size(LabelSize::Custom(Rems(0.72)))
+                                                .color(Color::Muted),
+                                        )
+                                        .child(div().flex_1().min_w_0())
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _window, cx| {
+                                                if this
+                                                    .db_collapsed_tables
+                                                    .contains(&folder_key_clone)
+                                                {
+                                                    this.db_collapsed_tables
+                                                        .remove(&folder_key_clone);
+                                                } else {
+                                                    this.db_collapsed_tables
+                                                        .insert(folder_key_clone.clone());
+                                                }
+                                                cx.notify();
+                                            },
+                                        ));
+
+                                    database_rows.push(tables_folder_row.into_any_element());
+
+                                    if tables_open {
+                                        if schema_tables.is_empty() {
+                                            database_rows.push(
+                                                h_flex()
+                                                    .id(format!(
+                                                        "database-multi-empty-tables-{index}-{schema_idx}"
+                                                    ))
+                                                    .pl(px(52.))
+                                                    .h(px(22.))
+                                                    .items_center()
+                                                    .child(
+                                                        Label::new("no tables")
+                                                            .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                                            .color(Color::Muted),
+                                                    )
+                                                    .into_any_element(),
+                                            );
+                                        }
+                                        for (table_index, (short_name, qualified_name)) in
+                                            schema_tables.iter().enumerate()
+                                        {
+                                            let table_read_only = database.read_only;
+                                            let table_label = database_connection_label(database);
+                                            let connection_name = database.name.clone();
+                                            let table_driver = database.driver.clone();
+                                            let table_root = database.root.clone();
+                                            let table_editable = !database.read_only;
+
+                                            let t_conn = connection_name.clone();
+                                            let t_label = table_label.clone();
+                                            let t_name = qualified_name.clone();
+                                            let t_driver = table_driver.clone();
+                                            let t_root = table_root.clone();
+                                            let m_conn = connection_name.clone();
+                                            let m_label = table_label.clone();
+                                            let m_name = qualified_name.clone();
+                                            let m_driver = table_driver.clone();
+                                            let m_root = table_root.clone();
+
+                                            let table_row = h_flex()
+                                                .id(format!(
+                                                    "database-multi-table-{index}-{schema_idx}-{table_index}"
+                                                ))
+                                                .w_full()
+                                                .flex_none()
+                                                .h(px(24.))
+                                                .pl(px(52.))
+                                                .pr_2()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .hover(|this| {
+                                                    this.bg(cx.theme().colors().element_hover)
+                                                })
+                                                .child(
+                                                    Icon::from_path(
+                                                        "icons/file_icons/db_schema_cubes.svg",
+                                                    )
+                                                    .size(IconSize::Medium)
+                                                    .color(Color::Muted),
+                                                )
+                                                .child(
+                                                    Label::new(short_name.clone())
+                                                        .size(LabelSize::Custom(PANEL_TEXT_REMS))
+                                                        .color(Color::Default)
+                                                        .truncate(),
+                                                )
+                                                .child(div().flex_1().min_w_0())
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, window, cx| {
+                                                        this.open_table_tab(
+                                                            t_conn.clone(),
+                                                            t_label.clone(),
+                                                            t_name.clone(),
+                                                            t_driver.clone(),
+                                                            t_root.clone(),
+                                                            Vec::new(),
+                                                            table_editable,
+                                                            table_read_only,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(
+                                                        move |this,
+                                                              event: &MouseDownEvent,
+                                                              window,
+                                                              cx| {
+                                                            cx.stop_propagation();
+                                                            this.deploy_table_context_menu(
+                                                                m_conn.clone(),
+                                                                m_label.clone(),
+                                                                m_name.clone(),
+                                                                m_driver.clone(),
+                                                                m_root.clone(),
+                                                                Vec::new(),
+                                                                table_editable,
+                                                                table_read_only,
+                                                                event.position,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ),
+                                                );
+
+                                            database_rows.push(table_row.into_any_element());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                 let schema_open = self.db_expanded_schemas.contains(&database.name);
                 let schema_node_name = database.name.clone();
                 let schema_node_root = database.root.clone();
@@ -22273,6 +22716,7 @@ impl Render for PhpPanel {
                         }
                         None => {}
                     }
+                }
                 }
 
                 // 2. Server Objects
