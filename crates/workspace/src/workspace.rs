@@ -9330,8 +9330,8 @@ impl Workspace {
                         .and_then(|state| state.size)
                         .unwrap_or_else(|| panel.default_size(window, cx));
                     let total_size = if position == DockPosition::Left || position == DockPosition::Right {
-                        // 38px tool window stripe + 6px Islands frame gap
-                        size + px(44.0)
+                        // Tool window stripes are outer full-height rails; dock owns only its 6px Islands gap
+                        size + px(6.0)
                     } else {
                         size
                     };
@@ -9345,7 +9345,7 @@ impl Workspace {
                 }
                 if let Some(min) = min_size {
                     let min_total = if position == DockPosition::Left || position == DockPosition::Right {
-                        min + px(44.0)
+                        min + px(6.0)
                     } else {
                         min
                     };
@@ -9358,9 +9358,6 @@ impl Workspace {
                 // Include 6px Islands gap above bottom dock island
                 container = container.h(size + px(6.0));
             }
-        } else if position == DockPosition::Left || position == DockPosition::Right {
-            // 38px tool window stripe + 2px outer frame margin before the center island
-            container = container.w(px(40.0)).h_full();
         }
 
         Some(container)
@@ -9620,8 +9617,8 @@ impl Workspace {
 
     fn resize_left_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
-        // Subtract 38px left tool window stripe + 6px Islands frame gap.
-        let adjusted = (new_size - px(44.0)).max(RESIZE_HANDLE_SIZE);
+        // Subtract 38px left tool window stripe + 2px outer frame margin + 6px Islands gap.
+        let adjusted = (new_size - px(46.0)).max(RESIZE_HANDLE_SIZE);
         let mut size = adjusted.min(workspace_width - RESIZE_HANDLE_SIZE);
 
         self.right_dock.read_with(cx, |right_dock, cx| {
@@ -9641,8 +9638,8 @@ impl Workspace {
 
     fn resize_right_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
-        // Subtract 38px right tool window stripe + 6px Islands frame gap.
-        let adjusted = (new_size - px(44.0)).max(RESIZE_HANDLE_SIZE);
+        // Subtract 38px right tool window stripe + 2px outer frame margin + 6px Islands gap.
+        let adjusted = (new_size - px(46.0)).max(RESIZE_HANDLE_SIZE);
         let mut size = adjusted.min(workspace_width - RESIZE_HANDLE_SIZE);
         self.left_dock.read_with(cx, |left_dock, cx| {
             let left_dock_size = left_dock
@@ -10420,16 +10417,27 @@ impl Render for Workspace {
                                             cx,
                                         ))
                                 } else {
-                                match bottom_dock_layout {
+                                // Full-height Left & Right Tool Window Stripes framing the Islands grid,
+                                // so full-width bottom panels span cleanly from Left Stripe to Right Stripe.
+                                let left_stripe = self
+                                    .left_dock
+                                    .read(cx)
+                                    .render_left_tool_window_stripe(window, cx);
+                                let right_stripe = self
+                                    .right_dock
+                                    .read(cx)
+                                    .render_right_tool_window_stripe(window, cx);
+                                let inner_layout = match bottom_dock_layout {
                                     BottomDockLayout::Full => div()
                                         .flex()
                                         .flex_col()
-                                        .h_full()
+                                        .size_full()
                                         .child(
                                             div()
                                                 .flex()
                                                 .flex_row()
                                                 .flex_1()
+                                                .min_h_0()
                                                 .overflow_hidden()
                                                 .children(self.render_dock(
                                                     DockPosition::Left,
@@ -10442,6 +10450,7 @@ impl Render for Workspace {
                                                         .flex()
                                                         .flex_col()
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .overflow_hidden()
                                                         .child(
                                                             h_flex()
@@ -10475,7 +10484,6 @@ impl Render for Workspace {
                                         .child(
                                             div()
                                                 .w_full()
-                                                .px(px(6.))
                                                 .children(self.render_dock(
                                                     DockPosition::Bottom,
                                                     &self.bottom_dock,
@@ -10487,7 +10495,7 @@ impl Render for Workspace {
                                     BottomDockLayout::LeftAligned => div()
                                         .flex()
                                         .flex_row()
-                                        .h_full()
+                                        .size_full()
                                         .child(
                                             div()
                                                 .flex()
@@ -10554,7 +10562,7 @@ impl Render for Workspace {
                                     BottomDockLayout::RightAligned => div()
                                         .flex()
                                         .flex_row()
-                                        .h_full()
+                                        .size_full()
                                         .children(self.render_dock(
                                             DockPosition::Left,
                                             &self.left_dock,
@@ -10621,7 +10629,7 @@ impl Render for Workspace {
                                     BottomDockLayout::Contained => div()
                                         .flex()
                                         .flex_row()
-                                        .h_full()
+                                        .size_full()
                                         .children(self.render_dock(
                                             DockPosition::Left,
                                             &self.left_dock,
@@ -10664,7 +10672,24 @@ impl Render for Workspace {
                                             window,
                                             cx,
                                         )),
-                                }
+                                };
+
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .size_full()
+                                    .overflow_hidden()
+                                    .child(left_stripe)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h_full()
+                                            .px(px(2.))
+                                            .overflow_hidden()
+                                            .child(inner_layout),
+                                    )
+                                    .child(right_stripe)
                                 }
                             })
                             .children(self.zoomed.as_ref().and_then(|view| {

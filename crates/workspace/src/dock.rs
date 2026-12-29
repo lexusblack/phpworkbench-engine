@@ -1592,7 +1592,7 @@ impl Dock {
         &self,
         _window: &mut Window,
         cx: &App,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let colors = cx.theme().colors();
         let workspace = self.workspace.clone();
 
@@ -2104,7 +2104,7 @@ impl Dock {
         &self,
         _window: &mut Window,
         cx: &App,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let colors = cx.theme().colors();
 
         let php_panel_ix = self.panel_index_for_persistent_name("PHP", cx);
@@ -2429,7 +2429,6 @@ impl Render for Dock {
                     .h_full()
                     .flex_row()
                     .pr(px(6.0))
-                    .child(self.render_left_tool_window_stripe(window, cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2498,7 +2497,6 @@ impl Render for Dock {
                                     ),
                             ),
                     )
-                    .child(self.render_right_tool_window_stripe(window, cx))
             } else {
                 div()
                     .id("dock-panel")
@@ -2536,37 +2534,10 @@ impl Render for Dock {
             }
         } else {
             let dispatch_context = KeyContext::new_with_defaults();
-            let colors = cx.theme().colors();
-            if self.position == DockPosition::Left {
-                div()
-                    .id("dock-panel")
-                    .key_context(dispatch_context)
-                    .track_focus(&self.focus_handle(cx))
-                    .flex()
-                    .w(px(40.0))
-                    .h_full()
-                    .flex_row()
-                    .pr(px(2.0))
-                    .bg(colors.surface_background)
-                    .child(self.render_left_tool_window_stripe(window, cx))
-            } else if self.position == DockPosition::Right {
-                div()
-                    .id("dock-panel")
-                    .key_context(dispatch_context)
-                    .track_focus(&self.focus_handle(cx))
-                    .flex()
-                    .w(px(40.0))
-                    .h_full()
-                    .flex_row()
-                    .pl(px(2.0))
-                    .bg(colors.surface_background)
-                    .child(self.render_right_tool_window_stripe(window, cx))
-            } else {
-                div()
-                    .id("dock-panel")
-                    .key_context(dispatch_context)
-                    .track_focus(&self.focus_handle(cx))
-            }
+            div()
+                .id("dock-panel")
+                .key_context(dispatch_context)
+                .track_focus(&self.focus_handle(cx))
         }
     }
 }
