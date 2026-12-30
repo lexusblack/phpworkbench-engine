@@ -138,10 +138,25 @@ fn probe_git_push_context(work_dir: &Path) -> GitPushProbe {
         .upstream_remote
         .clone()
         .or_else(|| probe.remotes.first().cloned());
-    if let Some(remote) = fetch_remote {
+    if let Some(remote) = fetch_remote.clone() {
         let _ = git_non_interactive_command(work_dir)
             .args(["fetch", &remote, "--prune"])
             .output();
+
+        // If the branch has no upstream yet, auto-link it when the remote already has
+        // a matching branch or (for master/main) a default remote branch like origin/main.
+        if probe.upstream_remote.is_none() && probe.branch.is_some() {
+            if let Some(linked) =
+                crate::manage_remotes_dialog::configure_remote_upstream_for_current_branch(
+                    work_dir, &remote,
+                )
+            {
+                if let Some((r, b)) = linked.split_once('/') {
+                    probe.upstream_remote = Some(r.to_string());
+                    probe.upstream_branch = Some(b.to_string());
+                }
+            }
+        }
     }
 
     // 5. Fallback outgoing commit log (handles unborn/just-committed repos before git_store refreshes).
@@ -508,7 +523,16 @@ impl PushDialog {
                     } else {
                         vec!["remote", "add", &name_for_cmd, &url_for_cmd]
                     };
-                    git_non_interactive_command(&work_dir).args(args).output()
+                    let out = git_non_interactive_command(&work_dir).args(args).output();
+                    if let Ok(ref res) = out {
+                        if res.status.success() {
+                            crate::manage_remotes_dialog::configure_remote_upstream_for_current_branch(
+                                &work_dir,
+                                &name_for_cmd,
+                            );
+                        }
+                    }
+                    out
                 })
                 .await;
 
@@ -615,6 +639,11 @@ impl PushDialog {
         let remote_name = self.remote_name.clone();
         let repository = self.repository.clone();
         let repo_for_refresh = repository.clone();
+        let needs_upstream = !self.has_upstream;
+        let work_dir = repository.read(cx).work_directory_abs_path.to_path_buf();
+        let upstream_remote = remote_name.to_string();
+        let upstream_branch = remote_branch_name.to_string();
+        let local_branch = branch_name.to_string();
 
         let receiver = repository.update(cx, move |repository, cx| {
             repository.push(
@@ -629,6 +658,21 @@ impl PushDialog {
 
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
+            if matches!(result, Ok(Ok(_))) && needs_upstream {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _ = git_non_interactive_command(&work_dir)
+                            .args([
+                                "branch",
+                                "--set-upstream-to",
+                                &format!("{upstream_remote}/{upstream_branch}"),
+                                &local_branch,
+                            ])
+                            .output();
+                    })
+                    .await;
+            }
             this.update_in(cx, |this, _window, cx| {
                 match result {
                     Ok(Ok(_)) => {
@@ -671,6 +715,11 @@ impl PushDialog {
         let remote_name = self.remote_name.clone();
         let repository = self.repository.clone();
         let repo_for_refresh = repository.clone();
+        let needs_upstream = !self.has_upstream;
+        let work_dir = repository.read(cx).work_directory_abs_path.to_path_buf();
+        let upstream_remote = remote_name.to_string();
+        let upstream_branch = remote_branch_name.to_string();
+        let local_branch = branch_name.to_string();
 
         let receiver = repository.update(cx, move |repository, cx| {
             repository.push(
@@ -685,6 +734,21 @@ impl PushDialog {
 
         cx.spawn_in(window, async move |this, cx| {
             let result = receiver.await;
+            if matches!(result, Ok(Ok(_))) && needs_upstream {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _ = git_non_interactive_command(&work_dir)
+                            .args([
+                                "branch",
+                                "--set-upstream-to",
+                                &format!("{upstream_remote}/{upstream_branch}"),
+                                &local_branch,
+                            ])
+                            .output();
+                    })
+                    .await;
+            }
             this.update_in(cx, |this, _window, cx| {
                 match result {
                     Ok(Ok(_)) => {

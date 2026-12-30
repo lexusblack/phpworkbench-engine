@@ -289,7 +289,8 @@ impl ManageRemotesDialog {
 
         let mode = self.edit_mode;
         let work_dir = self.work_dir.clone();
-        let prev_name = self.selected_index
+        let prev_name = self
+            .selected_index
             .and_then(|ix| self.remotes.get(ix))
             .map(|r| r.name.clone());
         let repo_handle = self.repository.clone();
@@ -298,100 +299,75 @@ impl ManageRemotesDialog {
         self.error_message = None;
 
         cx.spawn_in(window, async move |this, cx| {
+            let mut cmd_error: Option<String> = None;
             if let Some(dir) = work_dir {
-                cx.background_executor().spawn(async move {
-                    match mode {
-                        EditMode::Adding => {
-                            let _ = std::process::Command::new("git")
-                                .current_dir(&dir)
-                                .args(["remote", "add", &name, &url])
-                                .output();
-
-                            // Immediately fetch remote references
-                            let _ = std::process::Command::new("git")
-                                .current_dir(&dir)
-                                .args(["fetch", &name, "--prune"])
-                                .output();
-
-                            // Automatically configure upstream tracking for the current branch
-                            if let Ok(out) = std::process::Command::new("git")
-                                .current_dir(&dir)
-                                .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                                .output()
-                            {
-                                let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if !branch.is_empty() && branch != "HEAD" {
-                                    let has_remote_branch = std::process::Command::new("git")
-                                        .current_dir(&dir)
-                                        .args(["rev-parse", "--verify", &format!("refs/remotes/{name}/{branch}")])
-                                        .output()
-                                        .map(|o| o.status.success())
-                                        .unwrap_or(false);
-
-                                    if has_remote_branch {
-                                        let _ = std::process::Command::new("git")
-                                            .current_dir(&dir)
-                                            .args(["branch", "--set-upstream-to", &format!("{name}/{branch}"), &branch])
-                                            .output();
-
-                                        let ahead = std::process::Command::new("git")
-                                            .current_dir(&dir)
-                                            .args(["rev-list", "--count", &format!("{name}/{branch}..HEAD")])
-                                            .output()
-                                            .ok()
-                                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
-                                            .unwrap_or(0);
-
-                                        let behind = std::process::Command::new("git")
-                                            .current_dir(&dir)
-                                            .args(["rev-list", "--count", &format!("HEAD..{name}/{branch}")])
-                                            .output()
-                                            .ok()
-                                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
-                                            .unwrap_or(0);
-
-                                        if ahead == 0 && behind > 0 {
-                                            let _ = std::process::Command::new("git")
-                                                .current_dir(&dir)
-                                                .args(["merge", "--ff-only", &format!("{name}/{branch}")])
-                                                .output();
+                cmd_error = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match mode {
+                            EditMode::Adding => {
+                                let out = std::process::Command::new("git")
+                                    .current_dir(&dir)
+                                    .args(["remote", "add", &name, &url])
+                                    .output();
+                                if let Ok(out) = out {
+                                    if !out.status.success() {
+                                        let err =
+                                            String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                        if !err.is_empty() {
+                                            return Some(err);
                                         }
                                     }
                                 }
+                                configure_remote_upstream_for_current_branch(&dir, &name);
                             }
-                        }
-                        EditMode::Editing => {
-                            let old_name = prev_name.unwrap_or_else(|| name.clone());
-                            if old_name != name {
-                                let _ = std::process::Command::new("git")
+                            EditMode::Editing => {
+                                let old_name = prev_name.unwrap_or_else(|| name.clone());
+                                if old_name != name {
+                                    let _ = std::process::Command::new("git")
+                                        .current_dir(&dir)
+                                        .args(["remote", "rename", &old_name, &name])
+                                        .output();
+                                }
+                                let out = std::process::Command::new("git")
                                     .current_dir(&dir)
-                                    .args(["remote", "rename", &old_name, &name])
+                                    .args(["remote", "set-url", &name, &url])
                                     .output();
+                                if let Ok(out) = out {
+                                    if !out.status.success() {
+                                        let err =
+                                            String::from_utf8_lossy(&out.stderr).trim().to_string();
+                                        if !err.is_empty() {
+                                            return Some(err);
+                                        }
+                                    }
+                                }
+                                configure_remote_upstream_for_current_branch(&dir, &name);
                             }
-                            let _ = std::process::Command::new("git")
-                                .current_dir(&dir)
-                                .args(["remote", "set-url", &name, &url])
-                                .output();
-                            let _ = std::process::Command::new("git")
-                                .current_dir(&dir)
-                                .args(["fetch", &name, "--prune"])
-                                .output();
+                            EditMode::None => {}
                         }
-                        EditMode::None => {}
-                    }
-                }).await;
+                        None
+                    })
+                    .await;
             }
 
             if let Some(repo) = repo_handle {
                 this.update_in(cx, |_this, _window, cx| {
                     repo.update(cx, |repo, cx| repo.refresh(cx));
-                }).ok();
+                })
+                .ok();
             }
 
             this.update_in(cx, |this, window, cx| {
                 this.load_remotes(window, cx);
-            }).ok();
-        }).detach();
+                if let Some(err) = cmd_error {
+                    this.error_message = Some(err.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn cancel_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -401,57 +377,39 @@ impl ManageRemotesDialog {
     }
 
     fn on_ok(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_mode != EditMode::None {
+            let url = self.url_editor.read(cx).text(cx).trim().to_string();
+            if !url.is_empty() {
+                self.save_edit_or_add(window, cx);
+            }
+        }
+
         let work_dir = self.work_dir.clone();
         let repo = self.repository.clone();
+        let preferred_remote = self
+            .selected_index
+            .and_then(|ix| self.remotes.get(ix))
+            .map(|r| r.name.clone())
+            .or_else(|| self.remotes.first().map(|r| r.name.clone()))
+            .unwrap_or_else(|| "origin".to_string());
 
         cx.spawn_in(window, async move |_this, cx| {
             if let Some(dir) = work_dir {
-                cx.background_executor().spawn(async move {
-                    let _ = std::process::Command::new("git")
-                        .current_dir(&dir)
-                        .args(["fetch", "--all", "--prune"])
-                        .output();
-
-                    if let Ok(out) = std::process::Command::new("git")
-                        .current_dir(&dir)
-                        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-                        .output()
-                    {
-                        let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if !branch.is_empty() && branch != "HEAD" {
-                            let has_upstream = std::process::Command::new("git")
-                                .current_dir(&dir)
-                                .args(["rev-parse", "--verify", "@{upstream}"])
-                                .output()
-                                .map(|o| o.status.success())
-                                .unwrap_or(false);
-
-                            if !has_upstream {
-                                let has_origin = std::process::Command::new("git")
-                                    .current_dir(&dir)
-                                    .args(["rev-parse", "--verify", &format!("refs/remotes/origin/{branch}")])
-                                    .output()
-                                    .map(|o| o.status.success())
-                                    .unwrap_or(false);
-
-                                if has_origin {
-                                    let _ = std::process::Command::new("git")
-                                        .current_dir(&dir)
-                                        .args(["branch", "--set-upstream-to", &format!("origin/{branch}"), &branch])
-                                        .output();
-                                }
-                            }
-                        }
-                    }
-                }).await;
+                cx.background_executor()
+                    .spawn(async move {
+                        configure_remote_upstream_for_current_branch(&dir, &preferred_remote);
+                    })
+                    .await;
             }
 
             if let Some(repo) = repo {
                 cx.update(|_window, cx| {
                     repo.update(cx, |repo, cx| repo.refresh(cx));
-                }).ok();
+                })
+                .ok();
             }
-        }).detach();
+        })
+        .detach();
 
         cx.emit(DismissEvent);
     }
@@ -795,5 +753,239 @@ impl Render for ManageRemotesDialog {
                             .on_click(cx.listener(|this, _, window, cx| this.on_ok(window, cx))),
                     ),
             )
+    }
+}
+
+fn non_interactive_git(dir: &std::path::Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=5");
+    }
+    cmd
+}
+
+/// Resolves the remote tracking ref (`<remote>/<branch>`) to link for `local_branch`.
+///
+/// 1. Prefers an exact match `refs/remotes/<remote>/<local_branch>`.
+/// 2. If `local_branch` is a default branch (`master` or `main`) and no exact match exists,
+///    falls back to the remote's `HEAD` branch (e.g. `origin/main` when local is `master`)
+///    or a remote `main`/`master` branch.
+pub(crate) fn resolve_remote_tracking_branch(
+    dir: &std::path::Path,
+    remote: &str,
+    local_branch: &str,
+) -> Option<String> {
+    let exact_ref = format!("refs/remotes/{remote}/{local_branch}");
+    if non_interactive_git(dir)
+        .args(["rev-parse", "--verify", "--quiet", &exact_ref])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(format!("{remote}/{local_branch}"));
+    }
+
+    // Only map mismatched default branch names (`master` <-> `main`) automatically;
+    // feature branches should publish to their own remote branch name.
+    if local_branch != "master" && local_branch != "main" {
+        return None;
+    }
+
+    // Check `refs/remotes/<remote>/HEAD` (e.g., `refs/remotes/origin/main` -> `origin/main`).
+    if let Ok(out) = non_interactive_git(dir)
+        .args([
+            "symbolic-ref",
+            "--short",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let head_target = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !head_target.is_empty() && head_target.starts_with(&format!("{remote}/")) {
+                return Some(head_target);
+            }
+        }
+    }
+
+    // Fallback when remote HEAD wasn't written: check the opposite default branch name.
+    let alternate = if local_branch == "master" {
+        "main"
+    } else {
+        "master"
+    };
+    let alt_ref = format!("refs/remotes/{remote}/{alternate}");
+    if non_interactive_git(dir)
+        .args(["rev-parse", "--verify", "--quiet", &alt_ref])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(format!("{remote}/{alternate}"));
+    }
+
+    None
+}
+
+/// Enables `push.autoSetupRemote = true`, fetches `remote`, detects remote HEAD, and
+/// links the current branch's upstream tracking ref when possible.
+pub(crate) fn configure_remote_upstream_for_current_branch(
+    dir: &std::path::Path,
+    remote: &str,
+) -> Option<String> {
+    let _ = non_interactive_git(dir)
+        .args(["config", "push.autoSetupRemote", "true"])
+        .output();
+
+    let _ = non_interactive_git(dir)
+        .args(["fetch", remote, "--prune"])
+        .output();
+
+    let _ = non_interactive_git(dir)
+        .args(["remote", "set-head", remote, "--auto"])
+        .output();
+
+    let branch = non_interactive_git(dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty() && b != "HEAD")?;
+
+    // Preserve an already-valid upstream if one is configured.
+    if let Ok(out) = non_interactive_git(dir)
+        .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+        .output()
+    {
+        if out.status.success() {
+            let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !existing.is_empty() {
+                return Some(existing);
+            }
+        }
+    }
+
+    let target = resolve_remote_tracking_branch(dir, remote, &branch)?;
+    let set_ok = non_interactive_git(dir)
+        .args(["branch", "--set-upstream-to", &target, &branch])
+        .output()
+        .is_ok_and(|o| o.status.success());
+
+    if !set_ok {
+        return None;
+    }
+
+    let ahead = non_interactive_git(dir)
+        .args(["rev-list", "--count", &format!("{target}..HEAD")])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(0);
+    let behind = non_interactive_git(dir)
+        .args(["rev-list", "--count", &format!("HEAD..{target}")])
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(0);
+
+    if ahead == 0 && behind > 0 {
+        let _ = non_interactive_git(dir)
+            .args(["merge", "--ff-only", &target])
+            .output();
+    }
+
+    Some(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git should run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn links_master_to_origin_main_and_enables_auto_setup_remote() {
+        let base = std::env::temp_dir().join(format!(
+            "phpworkbench-remotes-upstream-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote_bare = base.join("remote.git");
+        let seed = base.join("seed");
+        let local = base.join("local");
+        std::fs::create_dir_all(&remote_bare).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+
+        run_git(&remote_bare, &["init", "--bare", "-b", "main"]);
+        run_git(&seed, &["init", "-b", "main"]);
+        run_git(&seed, &["config", "user.name", "Test"]);
+        run_git(&seed, &["config", "user.email", "test@example.com"]);
+        std::fs::write(seed.join("README.md"), "# remote\n").unwrap();
+        run_git(&seed, &["add", "README.md"]);
+        run_git(&seed, &["commit", "-m", "Initial commit"]);
+        run_git(&seed, &["remote", "add", "origin", remote_bare.to_str().unwrap()]);
+        run_git(&seed, &["push", "-u", "origin", "main"]);
+
+        // Local repo initialized on `master`
+        run_git(&local, &["init", "-b", "master"]);
+        run_git(&local, &["config", "user.name", "Test"]);
+        run_git(&local, &["config", "user.email", "test@example.com"]);
+        std::fs::write(local.join("index.php"), "<?php\n").unwrap();
+        run_git(&local, &["add", "index.php"]);
+        run_git(&local, &["commit", "-m", "First commit"]);
+        run_git(&local, &["remote", "add", "origin", remote_bare.to_str().unwrap()]);
+
+        let linked = configure_remote_upstream_for_current_branch(&local, "origin");
+        assert_eq!(linked.as_deref(), Some("origin/main"));
+
+        let upstream = std::process::Command::new("git")
+            .current_dir(&local)
+            .args(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&upstream.stdout).trim(),
+            "origin/main"
+        );
+
+        let auto_setup = std::process::Command::new("git")
+            .current_dir(&local)
+            .args(["config", "--get", "push.autoSetupRemote"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&auto_setup.stdout).trim(), "true");
+
+        // Feature branches should NOT be bound to origin/main
+        run_git(&local, &["checkout", "-b", "feature/payments"]);
+        assert_eq!(
+            resolve_remote_tracking_branch(&local, "origin", "feature/payments"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1667,12 +1667,14 @@ impl GitRepository for RealGitRepository {
                 return Ok(());
             }
 
-            let output = git
-                .build_command(&["checkout", &commit, "--"])
-                .envs(env.iter())
-                .args(paths.iter().map(|path| path.as_unix_str()))
-                .output()
-                .await?;
+            let mut command = git.build_command(&[
+                "checkout",
+                &commit,
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ]);
+            command.envs(env.iter());
+            let output = run_git_with_nul_stdin_paths(command, &paths).await?;
             anyhow::ensure!(
                 output.status.success(),
                 "Failed to checkout files:\n{}",
@@ -2769,12 +2771,10 @@ impl GitRepository for RealGitRepository {
             .spawn(async move {
                 let git = git?;
                 if !paths.is_empty() {
-                    let output = git
-                        .build_command(&["update-index", "--add", "--remove", "--"])
-                        .envs(env.iter())
-                        .args(paths.iter().map(|p| p.as_unix_str()))
-                        .output()
-                        .await?;
+                    let mut command =
+                        git.build_command(&["update-index", "--add", "--remove", "-z", "--stdin"]);
+                    command.envs(env.iter());
+                    let output = run_git_with_nul_stdin_paths(command, &paths).await?;
                     anyhow::ensure!(
                         output.status.success(),
                         "Failed to stage paths:\n{}",
@@ -2797,12 +2797,14 @@ impl GitRepository for RealGitRepository {
             .spawn(async move {
                 let git = git?;
                 if !paths.is_empty() {
-                    let output = git
-                        .build_command(&["reset", "--quiet", "--"])
-                        .envs(env.iter())
-                        .args(paths.iter().map(|p| p.as_std_path()))
-                        .output()
-                        .await?;
+                    let mut command = git.build_command(&[
+                        "reset",
+                        "--quiet",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ]);
+                    command.envs(env.iter());
+                    let output = run_git_with_nul_stdin_paths(command, &paths).await?;
 
                     anyhow::ensure!(
                         output.status.success(),
@@ -2825,17 +2827,23 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git?;
-                let mut args = vec!["stash", "push", "--quiet", "--include-untracked"];
+                if paths.is_empty() {
+                    return Ok(());
+                }
+                let mut args = vec![
+                    "stash",
+                    "push",
+                    "--quiet",
+                    "--include-untracked",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ];
                 if let Some(message) = message.as_deref() {
                     args.extend_from_slice(&["--message", message]);
                 }
-                args.push("--");
-                let output = git
-                    .build_command(&args)
-                    .envs(env.iter())
-                    .args(paths.iter().map(|p| p.as_unix_str()))
-                    .output()
-                    .await?;
+                let mut command = git.build_command(&args);
+                command.envs(env.iter());
+                let output = run_git_with_nul_stdin_paths(command, &paths).await?;
 
                 anyhow::ensure!(
                     output.status.success(),
@@ -4255,6 +4263,42 @@ struct GitBinaryCommandError {
     stdout: String,
     stderr: String,
     status: ExitStatus,
+}
+
+/// Runs a git command that accepts NUL-delimited repository paths on stdin
+/// (such as `git update-index --add --remove -z --stdin` or `--pathspec-from-file=- --pathspec-file-nul`),
+/// avoiding OS `ARG_MAX` (`E2BIG` / "Argument list too long") limits when operating on thousands of files.
+async fn run_git_with_nul_stdin_paths(
+    mut command: util::command::Command,
+    paths: &[RepoPath],
+) -> Result<Output> {
+    let total_bytes: usize = paths.iter().map(|p| p.as_unix_str().len() + 1).sum();
+    let mut payload = Vec::with_capacity(total_bytes);
+    for path in paths {
+        payload.extend_from_slice(path.as_unix_str().as_bytes());
+        payload.push(0);
+    }
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let write_fut = async move {
+            stdin.write_all(&payload).await?;
+            stdin.close().await
+        };
+        let (write_res, output_res) = futures::future::join(write_fut, child.output()).await;
+        let output = output_res?;
+        if output.status.success() {
+            write_res?;
+        }
+        return Ok(output);
+    }
+
+    Ok(child.output().await?)
 }
 
 async fn run_git_command(
@@ -7273,5 +7317,58 @@ mod tests {
             remote_urls.get("upstream").unwrap(),
             "/Users/user/My Projects/upstream.git"
         );
+    }
+
+    #[gpui::test]
+    async fn test_stage_and_unstage_many_paths_via_stdin(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo_dir = temp_dir.path().join("repo");
+        let deep_dir = repo_dir.join("nested_directory_with_long_name_for_arg_max_safety");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+
+        git_init_repo(&repo_dir);
+
+        let mut paths = Vec::with_capacity(250);
+        for i in 0..250 {
+            let file_name = format!("file with spaces {i:04}.php");
+            std::fs::write(deep_dir.join(&file_name), format!("<?php // {i}\n")).unwrap();
+            let rel = format!(
+                "nested_directory_with_long_name_for_arg_max_safety/{file_name}"
+            );
+            paths.push(RepoPath::new(&rel).unwrap());
+        }
+
+        let repo = RealGitRepository::new(
+            &repo_dir.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+
+        repo.stage_paths(paths.clone(), Arc::new(HashMap::default()))
+            .await
+            .expect("staging 250 paths via stdin should succeed");
+
+        let staged_out = repo
+            .git_binary()
+            .run(&["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert_eq!(staged_out.lines().count(), 250);
+
+        repo.unstage_paths(paths, Arc::new(HashMap::default()))
+            .await
+            .expect("unstaging 250 paths via stdin should succeed");
+
+        let staged_after = repo
+            .git_binary()
+            .run(&["diff", "--cached", "--name-only"])
+            .await
+            .unwrap();
+        assert!(staged_after.trim().is_empty());
     }
 }

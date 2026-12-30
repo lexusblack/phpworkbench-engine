@@ -187,7 +187,13 @@ fn run_git_init(
             .current_dir(&dir_for_cmd)
             .output();
         match output {
-            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) if out.status.success() => {
+                let _ = std::process::Command::new("git")
+                    .args(["config", "push.autoSetupRemote", "true"])
+                    .current_dir(&dir_for_cmd)
+                    .output();
+                Ok(())
+            }
             Ok(out) => {
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 Err(if err.is_empty() {
