@@ -6960,7 +6960,7 @@ impl Workspace {
         }
 
         if !project.visible_worktrees(cx).next().is_some() && active_project_path.is_none() {
-            title = "PhpStorm Home".to_string();
+            title = "Welcome to PhpWorkbench".to_string();
         }
 
         if project.is_via_collab() {
