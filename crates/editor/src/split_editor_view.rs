@@ -19,13 +19,13 @@ use gpui::ContentMask;
 use crate::{
     DisplayRow, Editor, EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT,
     MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt,
-    display_map::Block,
+    display_map::{Block, DisplaySnapshot},
     element::{EditorElement, SplitSide, header_jump_data, render_buffer_header},
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
 
-const DIFF_CONNECTOR_WIDTH: f32 = 28.0;
+const DIFF_CONNECTOR_WIDTH: f32 = 32.0;
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -189,11 +189,20 @@ impl RenderOnce for SplitEditorView {
         let state_for_drag = self.split_state.downgrade();
         let state_for_drop = self.split_state.downgrade();
 
-        let buffer_headers = SplitBufferHeadersElement::new(
-            lhs_editor.clone(),
-            rhs_editor.clone(),
-            self.style.clone(),
-        );
+        let has_companion = rhs_editor
+            .read(cx)
+            .display_map
+            .read(cx)
+            .companion()
+            .is_some();
+
+        let buffer_headers = has_companion.then(|| {
+            SplitBufferHeadersElement::new(
+                lhs_editor.clone(),
+                rhs_editor.clone(),
+                self.style.clone(),
+            )
+        });
 
         let lhs_editor_for_order = lhs_editor;
         let rhs_editor_for_order = rhs_editor;
@@ -208,7 +217,7 @@ impl RenderOnce for SplitEditorView {
                         let lhs_needs = lhs_editor_for_order.read(cx).has_autoscroll_request();
                         let rhs_needs = rhs_editor_for_order.read(cx).has_autoscroll_request();
                         // Always prepaint both editors before the center Bezier connector strip (index 1)
-                        // so any autoscroll has settled before connector curves are computed.
+                        // so any autoscroll + dynamic sync scroll has settled before curves are computed.
                         match (lhs_needs, rhs_needs) {
                             (false, true) => smallvec![2, 0, 1],
                             _ => smallvec![0, 2, 1],
@@ -252,7 +261,7 @@ impl RenderOnce for SplitEditorView {
                             .child(rhs),
                     ),
             )
-            .child(buffer_headers)
+            .children(buffer_headers)
     }
 }
 
@@ -715,6 +724,293 @@ impl SplitBufferHeadersElement {
     }
 }
 
+/// Piecewise-linear correspondence between LHS and RHS display rows in a spacer-free
+/// PhpStorm / IntelliJ / OpenIDEA split diff view.
+///
+/// As either pane scrolls, the viewport anchor line (smoothly blending from top at y=0,
+/// to viewport center in the document body, to bottom at the end of the file) is mapped
+/// through this table so LHS and RHS glide past insertions/deletions at matching rates
+/// while Bezier connector ribbons dynamically bend and morph in real time.
+#[derive(Clone, Debug)]
+pub(crate) struct SplitSyncScrollMap {
+    anchors: Vec<(f64, f64)>,
+    lhs_max_row: f64,
+    rhs_max_row: f64,
+}
+
+impl SplitSyncScrollMap {
+    pub(crate) fn from_hunk_spans(
+        spans: impl IntoIterator<Item = ((f64, f64), (f64, f64))>,
+        lhs_max_row: f64,
+        rhs_max_row: f64,
+    ) -> Self {
+        let mut anchors = vec![(0.0_f64, 0.0_f64)];
+        let push_anchor = |anchors: &mut Vec<(f64, f64)>, l: f64, r: f64| {
+            let (prev_l, prev_r) = *anchors.last().unwrap_or(&(0.0, 0.0));
+            let l = l.max(prev_l);
+            let r = r.max(prev_r);
+            if (l - prev_l).abs() > 1e-6 || (r - prev_r).abs() > 1e-6 {
+                anchors.push((l, r));
+            }
+        };
+
+        for ((l0, l1), (r0, r1)) in spans {
+            push_anchor(&mut anchors, l0, r0);
+            push_anchor(&mut anchors, l1.max(l0), r1.max(r0));
+        }
+
+        let (last_l, last_r) = *anchors.last().unwrap_or(&(0.0, 0.0));
+        let lhs_max_row = lhs_max_row.max(last_l);
+        let rhs_max_row = rhs_max_row.max(last_r);
+        push_anchor(&mut anchors, lhs_max_row, rhs_max_row);
+
+        Self {
+            anchors,
+            lhs_max_row,
+            rhs_max_row,
+        }
+    }
+
+    pub(crate) fn from_display_snapshots(lhs: &DisplaySnapshot, rhs: &DisplaySnapshot) -> Self {
+        let lhs_max_row = (lhs.max_point().row().0 + 1) as f64;
+        let rhs_max_row = (rhs.max_point().row().0 + 1) as f64;
+        let lhs_buf = lhs.buffer_snapshot();
+        let rhs_buf = rhs.buffer_snapshot();
+
+        let spans = lhs_buf
+            .diff_hunks()
+            .zip(rhs_buf.diff_hunks())
+            .filter_map(|(lhs_hunk, rhs_hunk)| {
+                if lhs_hunk.row_range.is_empty() && rhs_hunk.row_range.is_empty() {
+                    return None;
+                }
+                let lhs_span = hunk_display_row_span(lhs, &lhs_hunk.row_range);
+                let rhs_span = hunk_display_row_span(rhs, &rhs_hunk.row_range);
+                Some((lhs_span, rhs_span))
+            });
+
+        Self::from_hunk_spans(spans, lhs_max_row, rhs_max_row)
+    }
+
+    /// Maps a display row on the source side to the corresponding display row on the target side.
+    /// Zero-width seams (e.g., scrolling the shorter side across a pure insertion on the other side)
+    /// use a narrow continuous transition cushion so the opposite pane glides smoothly without snapping.
+    pub(crate) fn map_row(&self, src_row: f64, lhs_to_rhs: bool) -> f64 {
+        let pair = |ix: usize| -> (f64, f64) {
+            let (l, r) = self.anchors[ix];
+            if lhs_to_rhs { (l, r) } else { (r, l) }
+        };
+        let n = self.anchors.len();
+        if n == 0 {
+            return src_row.max(0.0);
+        }
+        let (first_a, first_b) = pair(0);
+        if src_row <= first_a {
+            return first_b;
+        }
+        let (last_a, last_b) = pair(n - 1);
+        if src_row >= last_a {
+            return last_b + (src_row - last_a);
+        }
+
+        // Scan segments in order (diff hunk counts are small; typically < 500 anchors).
+        let mut i = 0;
+        while i + 1 < n {
+            let (a0, b0) = pair(i);
+            let (a1, b1) = pair(i + 1);
+
+            // Detect a vertical step (zero-width seam on source side: a0 == a1, b1 > b0)
+            // and blend across a narrow ±0.5-line cushion on the surrounding segments.
+            if (a1 - a0).abs() <= 1e-6 && b1 > b0 {
+                let mut j = i + 1;
+                while j + 1 < n && (pair(j + 1).0 - a0).abs() <= 1e-6 {
+                    j += 1;
+                }
+                let (_, b_hi) = pair(j);
+                let prev_gap = if i > 0 { (a0 - pair(i - 1).0).max(0.0) } else { 0.0 };
+                let next_gap = if j + 1 < n {
+                    (pair(j + 1).0 - a0).max(0.0)
+                } else {
+                    0.0
+                };
+                let eps = 0.5_f64.min(prev_gap * 0.45).min(next_gap * 0.45);
+                if eps > 1e-4 && src_row >= a0 - eps && src_row <= a0 + eps {
+                    let b_start = if i > 0 {
+                        let (pa, pb) = pair(i - 1);
+                        let t = ((a0 - eps) - pa) / (a0 - pa).max(1e-6);
+                        pb + t * (b0 - pb)
+                    } else {
+                        b0
+                    };
+                    let b_end = if j + 1 < n {
+                        let (na, nb) = pair(j + 1);
+                        let t = ((a0 + eps) - a0) / (na - a0).max(1e-6);
+                        b_hi + t * (nb - b_hi)
+                    } else {
+                        b_hi
+                    };
+                    let t = (src_row - (a0 - eps)) / (2.0 * eps);
+                    return b_start + t * (b_end - b_start);
+                }
+                if (src_row - a0).abs() <= 1e-6 {
+                    return 0.5 * (b0 + b_hi);
+                }
+                i = j;
+                continue;
+            }
+
+            if src_row >= a0 && src_row <= a1 {
+                // Check if src_row falls inside the cushion of a vertical step right at a1.
+                if i + 2 < n && (pair(i + 2).0 - a1).abs() <= 1e-6 && pair(i + 2).1 > b1 {
+                    let mut j = i + 2;
+                    while j + 1 < n && (pair(j + 1).0 - a1).abs() <= 1e-6 {
+                        j += 1;
+                    }
+                    let prev_gap = (a1 - a0).max(0.0);
+                    let next_gap = if j + 1 < n {
+                        (pair(j + 1).0 - a1).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let eps = 0.5_f64.min(prev_gap * 0.45).min(next_gap * 0.45);
+                    if eps > 1e-4 && src_row >= a1 - eps {
+                        let (_, b_hi) = pair(j);
+                        let b_start = b0 + ((a1 - eps - a0) / (a1 - a0).max(1e-6)) * (b1 - b0);
+                        let b_end = if j + 1 < n {
+                            let (na, nb) = pair(j + 1);
+                            b_hi + (eps / (na - a1).max(1e-6)) * (nb - b_hi)
+                        } else {
+                            b_hi
+                        };
+                        let t = (src_row - (a1 - eps)) / (2.0 * eps);
+                        return b_start + t * (b_end - b_start);
+                    }
+                }
+                // Check if src_row falls inside the cushion of a vertical step right at a0.
+                if i > 0 && (a0 - pair(i - 1).0).abs() <= 1e-6 && b0 > pair(i - 1).1 {
+                    let mut k = i - 1;
+                    while k > 0 && (a0 - pair(k - 1).0).abs() <= 1e-6 {
+                        k -= 1;
+                    }
+                    let prev_gap = if k > 0 {
+                        (a0 - pair(k - 1).0).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let next_gap = (a1 - a0).max(0.0);
+                    let eps = 0.5_f64.min(prev_gap * 0.45).min(next_gap * 0.45);
+                    if eps > 1e-4 && src_row <= a0 + eps {
+                        let (_, b_lo) = pair(k);
+                        let b_start = if k > 0 {
+                            let (pa, pb) = pair(k - 1);
+                            pb + ((a0 - eps - pa) / (a0 - pa).max(1e-6)) * (b_lo - pb)
+                        } else {
+                            b_lo
+                        };
+                        let b_end = b0 + (eps / (a1 - a0).max(1e-6)) * (b1 - b0);
+                        let t = (src_row - (a0 - eps)) / (2.0 * eps);
+                        return b_start + t * (b_end - b_start);
+                    }
+                }
+
+                let t = (src_row - a0) / (a1 - a0).max(1e-6);
+                return b0 + t * (b1 - b0);
+            }
+
+            i += 1;
+        }
+
+        last_b
+    }
+
+    /// Computes the synchronized target scroll top (`dst_scroll_y`) given the source pane's
+    /// scroll top (`src_scroll_y`) and viewport height in display lines (`viewport_rows`).
+    pub(crate) fn target_scroll_y(
+        &self,
+        src_scroll_y: f64,
+        viewport_rows: f64,
+        lhs_to_rhs: bool,
+    ) -> f64 {
+        let src_scroll_y = src_scroll_y.max(0.0);
+        let viewport_rows = viewport_rows.max(1.0);
+        let (src_max, dst_max) = if lhs_to_rhs {
+            (self.lhs_max_row, self.rhs_max_row)
+        } else {
+            (self.rhs_max_row, self.lhs_max_row)
+        };
+
+        let max_src_scroll = (src_max - viewport_rows).max(0.0);
+        if max_src_scroll <= 1e-3 {
+            // Source fits entirely inside viewport: align top or scroll 1:1 past end.
+            let extra = src_scroll_y;
+            let mapped = self.map_row(extra, lhs_to_rhs);
+            return mapped.max(0.0);
+        }
+
+        if src_scroll_y > max_src_scroll {
+            // Past natural bottom (scroll_beyond_last_line): glide 1:1 past bottom alignment.
+            let extra = src_scroll_y - max_src_scroll;
+            let base_dst = (dst_max - viewport_rows).max(0.0);
+            return (base_dst + extra).max(0.0);
+        }
+
+        // Smoothly transition the sync anchor from top (0) at start of file,
+        // to viewport center (H/2) in the body, to bottom (H) at the end of file.
+        let half_h = viewport_rows * 0.5;
+        let anchor_offset = if src_scroll_y < half_h {
+            src_scroll_y
+        } else if src_scroll_y > max_src_scroll - half_h {
+            (viewport_rows - (max_src_scroll - src_scroll_y)).clamp(0.0, viewport_rows)
+        } else {
+            half_h
+        };
+
+        let src_anchor_row = src_scroll_y + anchor_offset;
+        let dst_anchor_row = self.map_row(src_anchor_row, lhs_to_rhs);
+        (dst_anchor_row - anchor_offset).max(0.0)
+    }
+}
+
+fn hunk_display_row_span(
+    snapshot: &DisplaySnapshot,
+    row_range: &std::ops::Range<MultiBufferRow>,
+) -> (f64, f64) {
+    let buf = snapshot.buffer_snapshot();
+    if !row_range.is_empty() {
+        let top_row = snapshot
+            .point_to_display_point(MultiBufferPoint::new(row_range.start.0, 0), Bias::Left)
+            .row()
+            .0 as f64;
+        let last_buf_row = row_range.end.0.saturating_sub(1);
+        let last_len = buf.line_len(MultiBufferRow(last_buf_row));
+        let bot_row = (snapshot
+            .point_to_display_point(
+                MultiBufferPoint::new(last_buf_row, last_len),
+                Bias::Right,
+            )
+            .row()
+            .0
+            + 1) as f64;
+        (top_row, bot_row.max(top_row))
+    } else {
+        let seam_row = if row_range.start.0 > 0 {
+            let prev_row = row_range.start.0 - 1;
+            let prev_len = buf.line_len(MultiBufferRow(prev_row));
+            (snapshot
+                .point_to_display_point(MultiBufferPoint::new(prev_row, prev_len), Bias::Right)
+                .row()
+                .0
+                + 1) as f64
+        } else {
+            snapshot
+                .point_to_display_point(MultiBufferPoint::new(0, 0), Bias::Left)
+                .row()
+                .0 as f64
+        };
+        (seam_row, seam_row)
+    }
+}
+
 /// One smooth cubic Bezier ribbon connecting a diff hunk between the Left and Right
 /// panes of [`SplitEditorView`] (JetBrains / PhpStorm / OpenIDEA Islands style).
 #[derive(Clone, Copy, Debug)]
@@ -770,9 +1066,9 @@ fn paint_bezier_diff_ribbon(
         return;
     }
 
-    // Horizontal tangent control points give the signature smooth JetBrains S-curve.
-    let cx_a = x0 + w * 0.45;
-    let cx_b = x0 + w * 0.55;
+    // Symmetric midpoint horizontal tangent control points match JetBrains DiffDrawUtil S-curves.
+    let cx_a = x0 + w * 0.5;
+    let cx_b = x0 + w * 0.5;
 
     let mut fill = PathBuilder::fill();
     fill.move_to(point(x0, ribbon.lhs_y0));
@@ -1096,5 +1392,46 @@ mod split_connector_tests {
 
         let (mod_light, _) = diff_connector_colors(DiffHunkStatusKind::Modified, Appearance::Light);
         assert_ne!(mod_dark, mod_light);
+    }
+
+    #[test]
+    fn test_sync_scroll_map_morphs_ribbons_across_insertion_and_aligns_ends() {
+        // LHS has 100 lines; RHS has 120 lines due to a 20-line pure insertion at LHS row 50
+        // (RHS rows 50..70).
+        let map = SplitSyncScrollMap::from_hunk_spans([((50.0, 50.0), (50.0, 70.0))], 100.0, 120.0);
+        let viewport = 20.0;
+
+        // Top aligns 0 -> 0
+        assert!((map.target_scroll_y(0.0, viewport, false) - 0.0).abs() < 1e-6);
+
+        // Before the insertion enters viewport center (RHS scroll=20, center=30): 1:1
+        assert!((map.target_scroll_y(20.0, viewport, false) - 20.0).abs() < 1e-6);
+
+        // While scrolling RHS through the 20-line insertion (RHS scroll=45 -> center=55,
+        // RHS scroll=55 -> center=65), LHS anchor stays pinned at row 50 so LHS scroll stays 40
+        // while RHS advances by 10 lines -> ribbon dynamically tilts & morphs!
+        let lhs_at_rhs_45 = map.target_scroll_y(45.0, viewport, false);
+        let lhs_at_rhs_55 = map.target_scroll_y(55.0, viewport, false);
+        assert!((lhs_at_rhs_45 - 40.0).abs() < 1e-6);
+        assert!((lhs_at_rhs_55 - 40.0).abs() < 1e-6);
+
+        // After the insertion passes above viewport center (RHS scroll=75 -> center=85),
+        // LHS resumes 1:1 shifted by 20 lines (LHS center=65 -> LHS scroll=55).
+        assert!((map.target_scroll_y(75.0, viewport, false) - 55.0).abs() < 1e-6);
+
+        // Bottom aligns exactly: RHS scroll=100 (120-20) -> LHS scroll=80 (100-20).
+        assert!((map.target_scroll_y(100.0, viewport, false) - 80.0).abs() < 1e-6);
+
+        // Reverse direction (scrolling LHS smoothly across seam 50) is monotonic with no jump.
+        let mut prev = -1.0;
+        for step in 0..=80 {
+            let rhs_y = map.target_scroll_y(step as f64, viewport, true);
+            assert!(
+                rhs_y + 1e-6 >= prev,
+                "reverse sync scroll must be monotonic: step={step} rhs_y={rhs_y} prev={prev}"
+            );
+            prev = rhs_y;
+        }
+        assert!((prev - 100.0).abs() < 1e-6);
     }
 }

@@ -25,7 +25,7 @@ use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
 use crate::{
     display_map::CompanionExcerptPatch,
     element::SplitSide,
-    split_editor_view::{SplitEditorState, SplitEditorView},
+    split_editor_view::{SplitEditorState, SplitEditorView, SplitSyncScrollMap},
 };
 use ui::{Toggleable as _, Tooltip, prelude::*, render_modifiers};
 use workspace::{
@@ -38,7 +38,6 @@ use crate::{
     Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
     ToggleSoftWrap,
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
-    display_map::Companion,
 };
 use zed_actions::{OpenSettingsAt, assistant::InlineAssist};
 
@@ -544,6 +543,7 @@ pub struct SplittableEditor {
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
     last_width: Option<Pixels>,
+    syncing_scroll: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -634,9 +634,10 @@ impl SplittableEditor {
         });
         // TODO(split-diff) we might want to tag editor events with whether they came from rhs/lhs
         let subscriptions = vec![
-            cx.subscribe(
+            cx.subscribe_in(
                 &rhs_editor,
-                |this, _, event: &EditorEvent, cx| match event {
+                window,
+                |this, _, event: &EditorEvent, window, cx| match event {
                     EditorEvent::ExpandExcerptsRequested {
                         excerpt_anchors,
                         lines,
@@ -648,6 +649,12 @@ impl SplittableEditor {
                             *direction,
                             cx,
                         );
+                    }
+                    EditorEvent::ScrollPositionChanged { local, autoscroll } => {
+                        if *local || *autoscroll {
+                            this.sync_scroll_from(true, window, cx);
+                        }
+                        cx.emit(event.clone());
                     }
                     _ => cx.emit(event.clone()),
                 },
@@ -699,6 +706,7 @@ impl SplittableEditor {
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
+            syncing_scroll: false,
             _subscriptions: subscriptions,
         }
     }
@@ -804,6 +812,12 @@ impl SplittableEditor {
                         }
                     }
                 }
+                EditorEvent::ScrollPositionChanged { local, autoscroll } => {
+                    if *local || *autoscroll {
+                        this.sync_scroll_from(false, window, cx);
+                    }
+                    cx.emit(event.clone());
+                }
                 _ => cx.emit(event.clone()),
             },
         )];
@@ -840,10 +854,6 @@ impl SplittableEditor {
             }),
         );
 
-        let rhs_display_map = self.rhs_editor.read(cx).display_map.clone();
-        let lhs_display_map = lhs_editor.read(cx).display_map.clone();
-        let rhs_display_map_id = rhs_display_map.entity_id();
-        let companion = cx.new(|_| Companion::new(rhs_display_map_id));
         let lhs = LhsEditor {
             editor: lhs_editor,
             multibuffer: lhs_multibuffer,
@@ -863,25 +873,14 @@ impl SplittableEditor {
 
         self.sync_lhs_for_paths(all_paths, cx);
 
-        rhs_display_map.update(cx, |dm, cx| {
-            dm.set_companion(Some((lhs_display_map, companion.clone())), cx);
-        });
+        // PhpStorm / OpenIDEA dynamic split diff: keep LHS and RHS spacer-free with independent
+        // scroll positions synchronized via piecewise-linear `SplitSyncScrollMap`, so diff Bezier
+        // ribbons dynamically bend and morph smoothly during scrolling.
         self.rhs_editor.update(cx, |editor, cx| {
             editor.inlay_hint_visibility_changed(cx);
         });
 
         let lhs = self.lhs.as_ref().unwrap();
-
-        let shared_scroll_anchor = self
-            .rhs_editor
-            .read(cx)
-            .scroll_manager
-            .scroll_anchor_entity();
-        lhs.editor.update(cx, |editor, _cx| {
-            editor
-                .scroll_manager
-                .set_shared_scroll_anchor(shared_scroll_anchor);
-        });
 
         let this = cx.entity().downgrade();
         self.rhs_editor.update(cx, |editor, _cx| {
@@ -920,6 +919,7 @@ impl SplittableEditor {
             cx.notify();
         });
 
+        self.sync_scroll_from(true, window, cx);
         cx.notify();
     }
 
@@ -975,6 +975,78 @@ impl SplittableEditor {
         }
     }
 
+    fn sync_scroll_from(
+        &mut self,
+        from_rhs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.syncing_scroll {
+            return;
+        }
+        let Some(lhs) = &self.lhs else {
+            return;
+        };
+        let lhs_editor = lhs.editor.clone();
+        let rhs_editor = self.rhs_editor.clone();
+
+        let lhs_snapshot = lhs_editor.update(cx, |editor, cx| editor.display_snapshot(cx));
+        let rhs_snapshot = rhs_editor.update(cx, |editor, cx| editor.display_snapshot(cx));
+
+        let (src_scroll_y, dst_scroll, viewport_rows) = if from_rhs {
+            let src_y = rhs_editor
+                .read(cx)
+                .scroll_manager
+                .scroll_position(&rhs_snapshot, cx)
+                .y;
+            let dst_pos = lhs_editor
+                .read(cx)
+                .scroll_manager
+                .scroll_position(&lhs_snapshot, cx);
+            let vh = rhs_editor
+                .read(cx)
+                .visible_line_count()
+                .or_else(|| lhs_editor.read(cx).visible_line_count())
+                .unwrap_or(30.0);
+            (src_y, dst_pos, vh)
+        } else {
+            let src_y = lhs_editor
+                .read(cx)
+                .scroll_manager
+                .scroll_position(&lhs_snapshot, cx)
+                .y;
+            let dst_pos = rhs_editor
+                .read(cx)
+                .scroll_manager
+                .scroll_position(&rhs_snapshot, cx);
+            let vh = lhs_editor
+                .read(cx)
+                .visible_line_count()
+                .or_else(|| rhs_editor.read(cx).visible_line_count())
+                .unwrap_or(30.0);
+            (src_y, dst_pos, vh)
+        };
+
+        let map = SplitSyncScrollMap::from_display_snapshots(&lhs_snapshot, &rhs_snapshot);
+        let target_y = map.target_scroll_y(src_scroll_y, viewport_rows, !from_rhs);
+        if (target_y - dst_scroll.y).abs() < 0.0005 {
+            return;
+        }
+
+        self.syncing_scroll = true;
+        let target_editor = if from_rhs { &lhs_editor } else { &rhs_editor };
+        target_editor.update(cx, |editor, cx| {
+            editor.set_scroll_position_internal(
+                gpui::point(dst_scroll.x, target_y),
+                false,
+                false,
+                window,
+                cx,
+            );
+        });
+        self.syncing_scroll = false;
+    }
+
     fn sync_cursor_to_other_side(
         &mut self,
         from_rhs: bool,
@@ -995,9 +1067,30 @@ impl SplittableEditor {
         let source_snapshot = source_editor.update(cx, |editor, cx| editor.snapshot(window, cx));
         let target_snapshot = target_editor.update(cx, |editor, cx| editor.snapshot(window, cx));
 
-        let display_point = source_snapshot
+        let mut display_point = source_snapshot
             .display_snapshot
             .point_to_display_point(source_point, Bias::Right);
+
+        if source_snapshot.display_snapshot.companion_snapshot().is_none() {
+            let (lhs_snap, rhs_snap) = if from_rhs {
+                (
+                    &target_snapshot.display_snapshot,
+                    &source_snapshot.display_snapshot,
+                )
+            } else {
+                (
+                    &source_snapshot.display_snapshot,
+                    &target_snapshot.display_snapshot,
+                )
+            };
+            let map = SplitSyncScrollMap::from_display_snapshots(lhs_snap, rhs_snap);
+            let mapped_row = map
+                .map_row(display_point.row().0 as f64, !from_rhs)
+                .round()
+                .max(0.0) as u32;
+            *display_point.row_mut() = mapped_row;
+        }
+
         let display_point = target_snapshot.clip_point(display_point, Bias::Right);
         let target_point = target_snapshot.display_point_to_point(display_point, Bias::Right);
 
